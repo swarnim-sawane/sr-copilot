@@ -1,0 +1,49 @@
+{
+  "manifest_version": 3,
+  "name": "KB MCP Helper - SR Copilot",
+  "version": "4.0.0",
+  "description": "AI-powered copilot for Oracle Service Requests",
+  "permissions": [
+    "sidePanel",
+    "scripting",
+    "activeTab",
+    "tabs",
+    "storage"
+  ],
+  "host_permissions": [
+    "https://fa-etmi-saasfaprod1.fa.ocs.oraclecloud.com/*",
+    "https://fa-etmi-saasfaprod1.fa.ocs.oraclecloud.com/fscmUI/redwood/x-limited-srviewer/main/main-messages-viewer",
+    "http://localhost:3000/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://fa-etmi-saasfaprod1.fa.ocs.oraclecloud.com/*",
+        "https://fa-etmi-saasfaprod1.fa.ocs.oraclecloud.com/fscmUI/redwood/x-limited-srviewer/main/main-messages-viewer"
+      ],
+      "js": [
+        "content-sr.js"
+      ],
+      "run_at": "document_idle"
+    }
+  ],
+  "side_panel": {
+    "default_path": "sidebar.html"
+  },
+  "action": {
+    "default_icon": {
+      "16": "icon16.png",
+      "48": "icon48.png",
+      "128": "icon128.png"
+    },
+    "default_title": "Open SR Copilot Sidebar"
+  },
+  "icons": {
+    "16": "icon16.png",
+    "48": "icon48.png",
+    "128": "icon128.png"
+  }
+}

@@ -1,0 +1,92 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <style>
+    body {
+      width: 320px;
+      padding: 16px;
+      font-family: system-ui, -apple-system, sans-serif;
+    }
+    h2 {
+      margin: 0 0 12px 0;
+      font-size: 18px;
+      color: #333;
+    }
+    button {
+      width: 100%;
+      padding: 12px;
+      margin: 8px 0;
+      border: none;
+      border-radius: 6px;
+      font-size: 14px;
+      font-weight: 500;
+      cursor: pointer;
+      transition: all 0.2s;
+    }
+    #extract-btn {
+      background: #0066cc;
+      color: white;
+    }
+    #extract-btn:hover {
+      background: #0052a3;
+    }
+    #force-extract-btn {
+      background: #ff9500;
+      color: white;
+    }
+    #force-extract-btn:hover {
+      background: #cc7700;
+    }
+    #open-app-btn {
+      background: #34c759;
+      color: white;
+    }
+    #open-app-btn:hover {
+      background: #2aa048;
+    }
+    .status {
+      padding: 12px;
+      margin: 12px 0;
+      border-radius: 6px;
+      font-size: 13px;
+      display: none;
+    }
+    .status.info {
+      background: #e3f2fd;
+      color: #1976d2;
+      border: 1px solid #1976d2;
+    }
+    .status.success {
+      background: #e8f5e9;
+      color: #2e7d32;
+      border: 1px solid #2e7d32;
+    }
+    .status.error {
+      background: #ffebee;
+      color: #c62828;
+      border: 1px solid #c62828;
+    }
+    .help-text {
+      font-size: 12px;
+      color: #666;
+      margin-top: 8px;
+    }
+  </style>
+</head>
+<body>
+  <h2>🔍 KB MCP Helper</h2>
+  
+  <button id="extract-btn">📥 Extract This SR</button>
+  <button id="force-extract-btn">⚡ Force Extract (Skip Check)</button>
+  <button id="open-app-btn">🌐 Open Web App</button>
+  
+  <div id="status" class="status"></div>
+  
+  <div class="help-text">
+    💡 Use "Force Extract" if auto-detection fails
+  </div>
+  
+  <script src="popup.js"></script>
+</body>
+</html>

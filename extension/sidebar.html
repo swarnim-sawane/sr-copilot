@@ -1,0 +1,621 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>SR Copilot</title>
+  <style>
+    * {
+      margin: 0;
+      padding: 0;
+      box-sizing: border-box;
+    }
+
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+      background: #0a0a0a;
+      color: #e5e5e5;
+      height: 100vh;
+      overflow: hidden;
+    }
+
+    .container {
+      display: flex;
+      flex-direction: column;
+      height: 100vh;
+    }
+
+    /* Icons */
+    .icon {
+      width: 18px;
+      height: 18px;
+      stroke: currentColor;
+      stroke-width: 2;
+      stroke-linecap: round;
+      stroke-linejoin: round;
+      fill: none;
+    }
+
+    .icon-lg {
+      width: 48px;
+      height: 48px;
+    }
+
+    .icon-md {
+      width: 24px;
+      height: 24px;
+    }
+
+    /* Header */
+    .header {
+      padding: 16px;
+      border-bottom: 1px solid #2a2a2a;
+      background: #111;
+    }
+
+    .header-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 8px;
+    }
+
+    .header-title {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 18px;
+      font-weight: 600;
+    }
+
+    .header-subtitle {
+      font-size: 12px;
+      color: #888;
+      margin-left: 26px;
+    }
+
+    .extract-btn-header {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      padding: 8px 12px;
+      background: #3b82f6;
+      color: white;
+      border: none;
+      border-radius: 6px;
+      font-size: 13px;
+      font-weight: 500;
+      cursor: pointer;
+      transition: all 0.2s;
+      white-space: nowrap;
+    }
+
+    .extract-btn-header:hover:not(:disabled) {
+      background: #2563eb;
+    }
+
+    .extract-btn-header:disabled {
+      opacity: 0.5;
+      cursor: not-allowed;
+    }
+
+    /* SR Badge */
+    .sr-badge {
+      margin: 16px;
+      padding: 12px;
+      background: linear-gradient(135deg, #1e3a8a 0%, #3b82f6 100%);
+      border-radius: 8px;
+      display: none;
+    }
+
+    .sr-badge.visible {
+      display: block;
+    }
+
+    .sr-number {
+      font-size: 16px;
+      font-weight: 600;
+      margin-bottom: 4px;
+    }
+
+    .sr-meta {
+      font-size: 12px;
+      opacity: 0.9;
+    }
+
+    /* Empty State */
+    .empty-state {
+      padding: 40px 16px;
+      text-align: center;
+    }
+
+    .empty-state.hidden {
+      display: none;
+    }
+
+    .empty-icon {
+      margin: 0 auto 16px;
+      opacity: 0.5;
+      color: #888;
+    }
+
+    .empty-title {
+      font-size: 18px;
+      font-weight: 600;
+      margin-bottom: 8px;
+    }
+
+    .empty-text {
+      font-size: 14px;
+      color: #888;
+      margin-bottom: 24px;
+    }
+
+    /* Buttons */
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 10px 16px;
+      border: none;
+      border-radius: 6px;
+      font-size: 14px;
+      font-weight: 500;
+      cursor: pointer;
+      transition: all 0.2s;
+    }
+
+    .btn-primary {
+      background: #3b82f6;
+      color: white;
+    }
+
+    .btn-primary:hover:not(:disabled) {
+      background: #2563eb;
+    }
+
+    .btn-primary:disabled {
+      opacity: 0.5;
+      cursor: not-allowed;
+    }
+
+    .btn-secondary {
+      background: #2a2a2a;
+      color: #e5e5e5;
+    }
+
+    .btn-secondary:hover:not(:disabled) {
+      background: #3a3a3a;
+    }
+
+    /* Tabs */
+    .tabs {
+      border-bottom: 1px solid #2a2a2a;
+      padding: 0 16px;
+      display: none;
+    }
+
+    .tabs.visible {
+      display: flex;
+    }
+
+    .tab {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      padding: 12px 16px;
+      background: none;
+      border: none;
+      color: #888;
+      font-size: 14px;
+      font-weight: 500;
+      cursor: pointer;
+      border-bottom: 2px solid transparent;
+      transition: all 0.2s;
+    }
+
+    .tab.active {
+      color: #3b82f6;
+      border-bottom-color: #3b82f6;
+    }
+
+    /* Content Area */
+    .content {
+      flex: 1;
+      overflow-y: auto;
+      padding: 16px;
+    }
+
+    .tab-content {
+      display: none;
+    }
+
+    .tab-content.active {
+      display: block;
+    }
+
+    /* Analysis Section */
+    .section {
+      background: #161616;
+      border: 1px solid #2a2a2a;
+      border-radius: 8px;
+      padding: 16px;
+      margin-bottom: 16px;
+    }
+
+    .section-title {
+      font-size: 14px;
+      font-weight: 600;
+      margin-bottom: 12px;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .summary-content {
+      font-size: 14px;
+      line-height: 1.6;
+      color: #ccc;
+    }
+
+    .summary-content h3 {
+      font-size: 16px;
+      margin: 16px 0 8px 0;
+      color: #fff;
+    }
+
+    .summary-content ul {
+      margin-left: 20px;
+      margin-top: 8px;
+    }
+
+    .summary-content li {
+      margin: 4px 0;
+    }
+
+    /* KB Links */
+    .kb-link {
+      display: flex;
+      align-items: start;
+      gap: 12px;
+      padding: 12px;
+      background: #1a1a1a;
+      border: 1px solid #2a2a2a;
+      border-radius: 6px;
+      margin-bottom: 8px;
+      cursor: pointer;
+      transition: all 0.2s;
+      text-decoration: none;
+      color: inherit;
+    }
+
+    .kb-link:hover {
+      background: #222;
+      border-color: #3b82f6;
+    }
+
+    .kb-link-icon {
+      color: #3b82f6;
+      flex-shrink: 0;
+    }
+
+    .kb-link-content {
+      flex: 1;
+    }
+
+    .kb-link-title {
+      font-size: 14px;
+      font-weight: 500;
+      margin-bottom: 4px;
+    }
+
+    .kb-link-desc {
+      font-size: 12px;
+      color: #888;
+    }
+
+    /* Chat */
+    .chat-messages {
+      min-height: 300px;
+      max-height: 400px;
+      overflow-y: auto;
+      margin-bottom: 16px;
+    }
+
+    .message {
+      display: flex;
+      gap: 12px;
+      margin-bottom: 16px;
+    }
+
+    .message-avatar {
+      width: 32px;
+      height: 32px;
+      border-radius: 50%;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+    }
+
+    .message.user .message-avatar {
+      background: #3b82f6;
+    }
+
+    .message.assistant .message-avatar {
+      background: #2a2a2a;
+    }
+
+    .message-content {
+      flex: 1;
+      background: #161616;
+      padding: 12px;
+      border-radius: 8px;
+      font-size: 14px;
+      line-height: 1.6;
+    }
+
+    .message-time {
+      font-size: 11px;
+      color: #666;
+      margin-top: 6px;
+    }
+
+    .chat-input-area {
+      display: flex;
+      gap: 8px;
+    }
+
+    .chat-input {
+      flex: 1;
+      background: #1a1a1a;
+      border: 1px solid #2a2a2a;
+      border-radius: 6px;
+      padding: 10px 12px;
+      color: #e5e5e5;
+      font-size: 14px;
+      resize: none;
+      font-family: inherit;
+      min-height: 40px;
+    }
+
+    .chat-input:focus {
+      outline: none;
+      border-color: #3b82f6;
+    }
+
+    /* Loading */
+    .loading {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      padding: 20px;
+      color: #888;
+    }
+
+    .spinner {
+      width: 16px;
+      height: 16px;
+      border: 2px solid #2a2a2a;
+      border-top-color: #3b82f6;
+      border-radius: 50%;
+      animation: spin 0.8s linear infinite;
+    }
+
+    @keyframes spin {
+      to { transform: rotate(360deg); }
+    }
+
+    /* Scrollbar */
+    ::-webkit-scrollbar {
+      width: 8px;
+    }
+
+    ::-webkit-scrollbar-track {
+      background: #0a0a0a;
+    }
+
+    ::-webkit-scrollbar-thumb {
+      background: #2a2a2a;
+      border-radius: 4px;
+    }
+
+    ::-webkit-scrollbar-thumb:hover {
+      background: #3a3a3a;
+    }
+
+    /* Actions */
+    .actions {
+      display: flex;
+      gap: 8px;
+      margin-top: 12px;
+    }
+
+    .action-btn {
+      flex: 1;
+      padding: 8px;
+      font-size: 13px;
+    }
+
+    /* Status */
+    .status {
+      padding: 8px 12px;
+      border-radius: 6px;
+      font-size: 13px;
+      margin: 12px 16px;
+      display: none;
+    }
+
+    .status.visible {
+      display: block;
+    }
+
+    .status.error {
+      background: #7f1d1d;
+      color: #fca5a5;
+    }
+
+    .status.success {
+      background: #14532d;
+      color: #86efac;
+    }
+
+    .status.info {
+      background: #1e3a8a;
+      color: #93c5fd;
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <!-- Header with Extract Button -->
+    <div class="header">
+      <div class="header-top">
+        <div>
+          <div class="header-title">
+            <svg class="icon" viewBox="0 0 24 24">
+              <path d="M12 8V12L14.5 14.5"></path>
+              <circle cx="12" cy="12" r="10"></circle>
+            </svg>
+            SR Copilot
+          </div>
+          <div class="header-subtitle">AI-Powered Assistant</div>
+        </div>
+        <button class="extract-btn-header" id="extract-btn">
+          <svg class="icon" viewBox="0 0 24 24">
+            <path d="M21 15V19C21 19.5304 20.7893 20.0391 20.4142 20.4142C20.0391 20.7893 19.5304 21 19 21H5C4.46957 21 3.96086 20.7893 3.58579 20.4142C3.21071 20.0391 3 19.5304 3 19V15"></path>
+            <polyline points="7 10 12 15 17 10"></polyline>
+            <line x1="12" y1="15" x2="12" y2="3"></line>
+          </svg>
+          Extract
+        </button>
+      </div>
+    </div>
+
+    <!-- SR Badge -->
+    <div class="sr-badge" id="sr-badge">
+      <div class="sr-number" id="sr-number">No SR</div>
+      <div class="sr-meta" id="sr-meta"></div>
+    </div>
+
+    <!-- Status -->
+    <div class="status" id="status"></div>
+
+    <!-- Empty State -->
+    <div class="empty-state" id="empty-state">
+      <svg class="icon icon-lg empty-icon" viewBox="0 0 24 24">
+        <path d="M14 2H6C5.46957 2 4.96086 2.21071 4.58579 2.58579C4.21071 2.96086 4 3.46957 4 4V20C4 20.5304 4.21071 21.0391 4.58579 21.4142C4.96086 21.7893 5.46957 22 6 22H18C18.5304 22 19.0391 21.7893 19.4142 21.4142C19.7893 21.0391 20 20.5304 20 20V8L14 2Z"></path>
+        <polyline points="14 2 14 8 20 8"></polyline>
+        <line x1="16" y1="13" x2="8" y2="13"></line>
+        <line x1="16" y1="17" x2="8" y2="17"></line>
+        <polyline points="10 9 9 9 8 9"></polyline>
+      </svg>
+      <div class="empty-title">No SR Extracted</div>
+      <div class="empty-text">
+        Navigate to an Oracle SR page and click the Extract button
+      </div>
+    </div>
+
+    <!-- Tabs -->
+    <div class="tabs" id="tabs">
+      <button class="tab active" data-tab="analysis">
+        <svg class="icon" viewBox="0 0 24 24">
+          <line x1="12" y1="20" x2="12" y2="10"></line>
+          <line x1="18" y1="20" x2="18" y2="4"></line>
+          <line x1="6" y1="20" x2="6" y2="16"></line>
+        </svg>
+        Analysis
+      </button>
+      <button class="tab" data-tab="chat">
+        <svg class="icon" viewBox="0 0 24 24">
+          <path d="M21 15C21 15.5304 20.7893 16.0391 20.4142 16.4142C20.0391 16.7893 19.5304 17 19 17H7L3 21V5C3 4.46957 3.21071 3.96086 3.58579 3.58579C3.96086 3.21071 4.46957 3 5 3H19C19.5304 3 20.0391 3.21071 20.4142 3.58579C20.7893 3.96086 21 4.46957 21 5V15Z"></path>
+        </svg>
+        Chat
+      </button>
+    </div>
+
+    <!-- Content -->
+    <div class="content">
+      <!-- Analysis Tab -->
+      <div class="tab-content active" id="analysis-tab">
+        <div class="section">
+          <div class="section-title">
+            <svg class="icon" viewBox="0 0 24 24">
+              <polyline points="22 12 18 12 15 21 9 3 6 12 2 12"></polyline>
+            </svg>
+            Summary
+          </div>
+          <div class="summary-content" id="summary-content">
+            <div class="loading">
+              <div class="spinner"></div>
+              Click "Analyze SR" to generate insights...
+            </div>
+          </div>
+          <div class="actions">
+            <button class="btn btn-primary action-btn" id="analyze-btn" disabled>
+              <svg class="icon" viewBox="0 0 24 24">
+                <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon>
+              </svg>
+              Analyze SR
+            </button>
+            <button class="btn btn-secondary action-btn" id="kb-search-btn" disabled>
+              <svg class="icon" viewBox="0 0 24 24">
+                <circle cx="11" cy="11" r="8"></circle>
+                <path d="M21 21L16.65 16.65"></path>
+              </svg>
+              Search KB
+            </button>
+          </div>
+        </div>
+
+        <div class="section">
+          <div class="section-title">
+            <svg class="icon" viewBox="0 0 24 24">
+              <path d="M4 19.5C4 18.837 4.26339 18.2011 4.73223 17.7322C5.20107 17.2634 5.83696 17 6.5 17H20"></path>
+              <path d="M6.5 2H20V22H6.5C5.83696 22 5.20107 21.7366 4.73223 21.2678C4.26339 20.7989 4 20.163 4 19.5V4.5C4 3.83696 4.26339 3.20107 4.73223 2.73223C5.20107 2.26339 5.83696 2 6.5 2Z"></path>
+            </svg>
+            Knowledge Base
+          </div>
+          <div id="kb-links">
+            <div style="color: #888; font-size: 14px; text-align: center; padding: 20px;">
+              No KB articles yet. Click "Search KB" or "Analyze SR".
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Chat Tab -->
+      <div class="tab-content" id="chat-tab">
+        <div class="chat-messages" id="chat-messages">
+          <div style="text-align: center; padding: 40px 20px; color: #888;">
+            <svg class="icon icon-lg" viewBox="0 0 24 24" style="margin: 0 auto 12px;">
+              <path d="M21 15C21 15.5304 20.7893 16.0391 20.4142 16.4142C20.0391 16.7893 19.5304 17 19 17H7L3 21V5C3 4.46957 3.21071 3.96086 3.58579 3.58579C3.96086 3.21071 4.46957 3 5 3H19C19.5304 3 20.0391 3.21071 20.4142 3.58579C20.7893 3.96086 21 4.46957 21 5V15Z"></path>
+            </svg>
+            <div style="font-size: 16px; font-weight: 600; margin-bottom: 8px;">SR Copilot Ready</div>
+            <div style="font-size: 14px;">Ask questions about the current SR</div>
+          </div>
+        </div>
+
+        <div class="chat-input-area">
+          <textarea 
+            id="chat-input" 
+            class="chat-input" 
+            placeholder="Extract an SR first..."
+            rows="2"
+            disabled
+          ></textarea>
+          <button class="btn btn-primary" id="send-btn" disabled>
+            <svg class="icon" viewBox="0 0 24 24">
+              <line x1="22" y1="2" x2="11" y2="13"></line>
+              <polygon points="22 2 15 22 11 13 2 9 22 2"></polygon>
+            </svg>
+          </button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script src="sidebar.js"></script>
+</body>
+</html>
