@@ -5,6 +5,14 @@ const QDRANT_URL = process.env.QDRANT_URL || "http://localhost:6333";
 const COLLECTION_NAME = process.env.QDRANT_COLLECTION || "sr_chunks";
 const VECTOR_SIZE = 768; // nomic-embed-text dimension
 
+let qdrantReachable: boolean | null = null; // null=unknown, false=unavailable, true=ok
+
+function isConnectionError(err: any): boolean {
+    return err?.cause?.code === 'ECONNREFUSED' ||
+        err?.message?.includes('fetch failed') ||
+        err?.message?.includes('ECONNREFUSED');
+}
+
 interface QdrantPoint {
     id: string;
     vector: number[];
@@ -75,8 +83,15 @@ export async function ensureCollection(): Promise<void> {
         );
 
         console.log(`[Vector] Created collection ${COLLECTION_NAME} with srnumber index`);
-    } catch (error) {
-        console.error("[Vector] Error ensuring collection:", error);
+    } catch (error: any) {
+        if (isConnectionError(error)) {
+            if (qdrantReachable !== false) {
+                qdrantReachable = false;
+                console.warn(`[Vector] Qdrant not reachable at ${QDRANT_URL} — vector features disabled`);
+            }
+        } else {
+            console.error("[Vector] Error ensuring collection:", error);
+        }
         throw error;
     }
 }
@@ -244,7 +259,10 @@ export async function indexSR(srData: any): Promise<number> {
             `[Vector] Successfully indexed ${points.length} chunks for SR ${srData.srnumber}`
         );
         return points.length;
-    } catch (error) {
+    } catch (error: any) {
+        if (isConnectionError(error)) {
+            return 0; // silent — already warned in ensureCollection
+        }
         console.error(`[Vector] Error indexing SR ${srData.srnumber}:`, error);
         throw error;
     }
@@ -319,8 +337,10 @@ export async function searchSRChunks(
         );
 
         return results;
-    } catch (error) {
-        console.error(`[Vector] Search error for SR ${srNumber}:`, error);
+    } catch (error: any) {
+        if (!isConnectionError(error)) {
+            console.error(`[Vector] Search error for SR ${srNumber}:`, error);
+        }
         return [];
     }
 }

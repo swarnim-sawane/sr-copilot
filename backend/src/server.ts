@@ -104,6 +104,26 @@ const upload = multer({
   }
 });
 
+function fixMojibake(str: string): string {
+  if (!str) return str;
+  return str
+    .replace(/â€¢/g, '•')
+    .replace(/â€"/g, '–')
+    .replace(/â€"/g, '—')
+    .replace(/â€˜/g, '\u2018')
+    .replace(/â€™/g, '\u2019')
+    .replace(/â€œ/g, '\u201C')
+    .replace(/Â /g, ' ');
+}
+
+function sanitizeMessages(messages: any[]): any[] {
+  return messages.map(m => ({
+    ...m,
+    content_text: fixMojibake(m.content_text || ''),
+    author: fixMojibake(m.author || ''),
+  }));
+}
+
 // Helper function to analyze files asynchronously
 async function analyzeFileAsync(
   fileId: number,
@@ -544,7 +564,7 @@ app.post('/sr-data', async (req, res) => {
     // Index in vector database (async)
     indexSR({ ...srData, srnumber: srData.sr_number })
       .then((count) => console.log(`[SR Data] ✅ Indexed ${count} chunks for ${srData.sr_number}`))
-      .catch((err) => console.warn(`[SR Data] ⚠️ Vector indexing failed:`, err));
+      .catch((err) => console.warn(`[SR Data] ⚠️ Vector indexing skipped: ${err.message}`));
 
     res.json({
       success: true,
@@ -579,7 +599,7 @@ app.get('/srs/:srNumber', (req, res) => {
     }
 
     const srId = (sr as SRData).id;
-    const messages = getSRMessages(srId);
+    const messages = sanitizeMessages(getSRMessages(srId));
     const analysis = getAnalysis(srId);
     const kbLinks = getKBLinks(srId);
 
@@ -778,12 +798,16 @@ app.post('/sr/:srNumber/chat', async (req, res) => {
     const messages = getSRMessages(srId);
     const srData: SRData = { ...(sr as SRData), messages, files };
 
-    res.setHeader('Content-Type', 'text/event-stream');
+    // ✅ FIXED
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
     res.setHeader('Cache-Control', 'no-cache');
     res.setHeader('Connection', 'keep-alive');
     res.flushHeaders();
 
+
     let fullAnswer = '';
+
+
 
     if (mode === 'deep') {
       try {

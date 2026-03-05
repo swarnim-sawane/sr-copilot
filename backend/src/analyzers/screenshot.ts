@@ -82,5 +82,5 @@ function generateSummary(rawAnalysis: string): string {
     const preview = rawAnalysis.substring(0, 300);
     const hasMore = rawAnalysis.length > 300;
     
-    return `📸 **Screenshot Analysis**\n\n${preview}${hasMore ? '...\n\n_Full details available in raw analysis_' : ''}`;
+    return `📸 **Screenshot Analysis:**\n\n${preview}${hasMore ? '...\n\n_Full details available in raw analysis_' : ''}`;
 }
