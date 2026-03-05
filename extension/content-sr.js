@@ -266,28 +266,51 @@ class OracleSRExtractor {
 
     // Add this new method to the OracleSRExtractor class
 
+    // Parse Oracle's D/M/YYYY H:MM AM/PM format to ISO string
+    parseOracleTimestamp(raw) {
+        const normalized = raw.replace(/\s+/g, ' ').trim();
+        const match = normalized.match(/(\d{1,2})\/(\d{1,2})\/(\d{4}),?\s*(\d{1,2}):(\d{2})(?::\d{2})?\s*(AM|PM)/i);
+        if (!match) return null;
+
+        let [, day, month, year, hours, minutes, ampm] = match;
+        hours = parseInt(hours, 10);
+        minutes = parseInt(minutes, 10);
+        if (ampm.toUpperCase() === 'PM' && hours !== 12) hours += 12;
+        if (ampm.toUpperCase() === 'AM' && hours === 12) hours = 0;
+
+        const date = new Date(parseInt(year), parseInt(month) - 1, parseInt(day), hours, minutes);
+        return isNaN(date.getTime()) ? null : date.toISOString();
+    }
+
+
+    fixMojibake(str) {
+        return str
+            .replace(/â€¢/g, '•')      // bullet •
+            .replace(/â€"/g, '–')      // en dash –
+            .replace(/â€"/g, '—')      // em dash —
+            .replace(/â€˜/g, '\u2018') // left single quote '
+            .replace(/â€™/g, '\u2019') // right single quote '
+            .replace(/â€œ/g, '\u201C') // left double quote "
+            .replace(/â€\x9D/g, '\u201D') // right double quote "
+            .replace(/Â /g, ' ')        // non-breaking space
+            .replace(/Â·/g, '·');       // middle dot
+    }
+
     cleanMessageContent(rawContent) {
         let content = rawContent;
-
-        // Remove "Message Subtype[text]Message Subtype" pattern
-        content = content.replace(/Message\s*(?:Sub\s*)?Type[:\s]*[^Created]+Message\s*(?:Sub\s*)?Type/gi, '');
-
-        // Remove "Visibility Code[text]Visibility Code" pattern
-        content = content.replace(/Visibility\s*Code[:\s]*[^Created]+Visibility\s*Code/gi, '');
-
-        // Remove standalone metadata labels
-        content = content.replace(/\b(Message\s*(?:Sub\s*)?Type|Visibility\s*Code|Contains\s*PII\s*Data|Created\s*By)[:\s]*/gi, '');
-
-        // Remove "Created By: email@example.com"
-        content = content.replace(/Created\s*By[:\s]*[\w@.\-]+/gi, '');
-
-        // Clean up excessive whitespace and newlines
-        content = content.replace(/\n{3,}/g, '\n\n'); // Max 2 newlines
-        content = content.replace(/[ \t]+/g, ' '); // Normalize spaces
-        content = content.trim();
-
-        return content;
+        content = this.fixMojibake(content);
+        // Remove metadata noise — handles both "Label: value" and "Label value" (no colon)
+        content = content.replace(/Message\s*(?:Sub\s*)?Type:?\s*[^\n]*/gi, '');
+        content = content.replace(/Visibility\s*Code:?\s*[^\n]*/gi, '');
+        content = content.replace(/Created\s*By:?\s*[\w@.\-]+/gi, '');
+        content = content.replace(/\b(Contains\s*PII\s*Data):?\s*/gi, '');
+        content = content.replace(/\n{3,}/g, '\n\n');
+        content = content.replace(/[ \t]+/g, ' ');
+        return content.trim();
     }
+
+
+
 
 
 
@@ -299,229 +322,134 @@ class OracleSRExtractor {
         console.log('[SR Extractor] 🔍 Extracting messages from Oracle list view...');
         const messages = [];
 
-        // Target the Oracle list view items
         const listItems = document.querySelectorAll(
-            'li.oj-listview-item-element, ' +
-            'li.oj-listview-item, ' +
-            'li[class*="oj-listview-item"]'
+            'li.oj-listview-item-element, li.oj-listview-item, li[class*="oj-listview-item"]'
         );
-
-        console.log(`[SR Extractor] Found ${listItems.length} message items`);
+        console.log(`[SR Extractor] Found ${listItems.length} list items`);
 
         for (const item of listItems) {
             try {
-                // Skip if item is too small (likely a template or empty row)
-                const itemText = item.textContent.trim();
-                if (itemText.length < 20) continue;
+                if (item.textContent.trim().length < 20) continue;
 
-                // ==========================================
-                // 1. EXTRACT MESSAGE TYPE (from badge)
-                // ==========================================
+                // ── 1. MESSAGE TYPE ─────────────────────────────────────────
                 let messageType = 'Message';
-                const badgeElement = item.querySelector('.oj-badge, span.oj-badge');
-                if (badgeElement) {
-                    const badgeText = badgeElement.textContent.trim();
-
-                    // Clean up Oracle's badge text
+                const badge = item.querySelector('[slot="overline"] .oj-badge, [slot="overline"] span.oj-badge');
+                if (badge) {
+                    const badgeText = badge.textContent.replace(/\s+/g, ' ').trim();
                     const typeMap = {
-                        'Internal Note': 'Internal Note',
-                        'Response': 'Response',
-                        'Customer Entry': 'Customer Entry',
-                        'EMAIL': 'Email',
-                        'Email': 'Email',
-                        'Contains PII Data': 'Internal Note',
-                        'System Message': 'System Activity',
-                        'Note': 'Internal Note'
+                        'Internal Note': 'Internal Note', 'Response': 'Response',
+                        'Customer Entry': 'Customer Entry', 'EMAIL': 'Email',
+                        'Email': 'Email', 'Contains PII Data': 'Internal Note',
+                        'System Message': 'System Activity', 'Note': 'Internal Note'
                     };
-
                     messageType = typeMap[badgeText] || badgeText;
                 }
 
-                // ==========================================
-                // 2. EXTRACT MESSAGE CONTENT (from rich text container)
-                // ==========================================
+                // ── 2. CONTENT ──────────────────────────────────────────────
+                // FIX: use [id*=] not class selector — page uses id="outputrichtextcontainer..."
                 let content = '';
-
-                // Primary: Look for output-rich-text-container (most reliable)
-                const richTextContainer = item.querySelector(
-                    '.output-rich-text-container, ' +
-                    '[id*="outputrichtextcontainer"], ' +
-                    'div[id*="richtextcontainer"]'
-                );
-
-                if (richTextContainer) {
-                    // Get HTML content to preserve formatting
-                    const htmlContent = richTextContainer.innerHTML;
-
-                    // Convert to clean text (preserve line breaks)
-                    content = htmlContent
+                const richTextById = item.querySelector('[id*="outputrichtextcontainer"]');
+                if (richTextById) {
+                    content = richTextById.innerHTML
                         .replace(/<br\s*\/?>/gi, '\n')
                         .replace(/<\/p>/gi, '\n')
-                        .replace(/<[^>]+>/g, '') // Strip remaining HTML tags
+                        .replace(/<[^>]+>/g, '')
                         .replace(/&nbsp;/g, ' ')
                         .replace(/&amp;/g, '&')
                         .replace(/&lt;/g, '<')
                         .replace(/&gt;/g, '>')
+                        .replace(/\n{3,}/g, '\n\n')
                         .trim();
                 }
 
-                // Fallback: Look in slot elements
+                // Fallback: oj-sp-output-rich-text element text
                 if (!content || content.length < 20) {
-                    const slotElements = item.querySelectorAll(
-                        '[slot="overline"], ' +
-                        '[slot="selector1"], ' +
-                        '.oj-sp-output-rich-text'
-                    );
-
-                    for (const slot of slotElements) {
-                        const text = slot.textContent.trim();
-                        if (text.length > 20 && !text.includes('Created By')) {
-                            content = text;
-                            break;
-                        }
-                    }
+                    const ojRich = item.querySelector('oj-sp-output-rich-text');
+                    if (ojRich) content = ojRich.textContent.trim();
                 }
 
-                // Skip if no meaningful content
                 if (!content || content.length < 15) {
-                    console.log(`[SR Extractor] Skipping item with no content`);
+                    console.log('[SR Extractor] Skipping item — no content found');
                     continue;
                 }
-
-                // Clean up metadata that got mixed in
                 content = this.cleanMessageContent(content);
 
-                // ==========================================
-                // 3. EXTRACT TIMESTAMP
-                // ==========================================
+                // ── 3. TIMESTAMP ────────────────────────────────────────────
                 let timestamp = null;
-                const timestampElement = item.querySelector(
-                    '[slot="action"], ' +
-                    '.oj-typography-body-sm.oj-text-color-secondary, ' +
-                    '[class*="date"], ' +
-                    '[class*="time"]'
-                );
+                const actionSlot = item.querySelector('[slot="action"]');
+                if (actionSlot) {
+                    timestamp = this.parseOracleTimestamp(
+                        actionSlot.textContent.replace(/\s+/g, ' ').trim()
+                    );
+                }
 
-                if (timestampElement) {
-                    const timeText = timestampElement.textContent.trim();
-                    // Match date patterns like "12/23 5:17 pm" or "12/23/2024 5:17 pm"
-                    const dateMatch = timeText.match(/\d{1,2}\/\d{1,2}(?:\/\d{2,4})?\s+\d{1,2}:\d{2}\s*(?:am|pm)/i);
-                    if (dateMatch) {
-                        timestamp = dateMatch[0];
-                    } else if (timeText.match(/\d{1,2}\/\d{1,2}\/\d{4}/)) {
-                        timestamp = timeText;
+                // ── 4. AUTHOR ───────────────────────────────────────────────
+                // FIX: page renders "Created By\nswarnim@oracle.com" — NO colon
+                let author = 'Unknown';
+                const quaternaryDivs = item.querySelectorAll('[slot="quaternary"]');
+                for (const div of quaternaryDivs) {
+                    const text = div.textContent.replace(/\s+/g, ' ').trim();
+                    if (text.includes('Created By')) {
+                        // Strip "Created By" with optional colon — handles both variants
+                        const extracted = text.replace(/Created\s+By:?\s*/i, '').trim();
+                        if (extracted && extracted.length > 0 && extracted.length < 200) {
+                            author = extracted.split(/[\n\r]/)[0].trim();
+                            break;
+                        }
                     }
                 }
 
-                // ==========================================
-                // 4. EXTRACT AUTHOR (Created By)
-                // ==========================================
-                let author = 'Unknown';
-                const authorElements = item.querySelectorAll(
-                    '[slot="quaternary"]'
-                );
-
-                for (const elem of authorElements) {
-                    const text = elem.textContent.trim();
-
-                    // Look for "Created By: email" or just "email"
-                    if (text.includes('Created By')) {
-                        const match = text.match(/Created By[:\s]*(.+)/i);
-                        if (match) {
-                            author = match[1].trim();
-                            break;
-                        }
-                    } else if (text.includes('@') || (text.length > 3 && text.length < 100)) {
-                        author = text;
+                // ── 5. SUBTYPE ──────────────────────────────────────────────
+                // FIX: page renders "Message Sub Type Update" — NO colon
+                let messageSubtype = null;
+                for (const div of quaternaryDivs) {
+                    const text = div.textContent.replace(/\s+/g, ' ').trim();
+                    // Matches "Message Sub Type Update", "Message Sub Type System Message", etc.
+                    const m = text.match(/Message\s+Sub\s+Type:?\s+(.+?)(?:\s*Created\s+By|$)/i);
+                    if (m && m[1] && m[1].trim().length < 100) {
+                        messageSubtype = m[1].trim();
                         break;
                     }
                 }
 
-                // Fallback: Search in item text
-                if (author === 'Unknown') {
-                    const createdByMatch = itemText.match(/Created By[:\s]*([^\n]+)/i);
-                    if (createdByMatch) {
-                        author = createdByMatch[1].trim().replace(/Message Sub Type.*/i, '').trim();
-                    }
-                }
-
-                // ==========================================
-                // 5. EXTRACT MESSAGE SUBTYPE
-                // ==========================================
-                let messageSubtype = null;
-
-                // Look for "Message Type: [subtype]" or "Message Sub Type: [subtype]"
-                const subtypeMatch = itemText.match(/Message\s+(?:Sub\s+)?Type[:\s]*([^\n]+)/i);
-                if (subtypeMatch) {
-                    messageSubtype = subtypeMatch[1]
-                        .trim()
-                        .replace(/Created By.*/i, '')
-                        .replace(/Visibility Code.*/i, '')
-                        .trim();
-
-                    if (messageSubtype.length > 100) messageSubtype = null;
-                }
-
-                // ==========================================
-                // 6. EXTRACT VISIBILITY (Internal/External)
-                // ==========================================
+                // ── 6. VISIBILITY ───────────────────────────────────────────
                 let visibility = null;
-                const visibilityElement = item.querySelector('[slot="trailing"]');
-
-                if (visibilityElement) {
-                    const visText = visibilityElement.textContent.trim();
-                    if (visText.match(/Internal|External/i)) {
-                        visibility = visText.match(/Internal/i) ? 'Internal' : 'External';
-                    }
+                const trailing = item.querySelector('[slot="trailing"]');
+                if (trailing) {
+                    const visText = trailing.textContent.trim();
+                    visibility = /Internal/i.test(visText) ? 'Internal'
+                        : /External/i.test(visText) ? 'External' : null;
                 }
 
-                // Fallback: Search in text
-                if (!visibility) {
-                    const visMatch = itemText.match(/Visibility\s+Code[:\s]*(Internal|External)/i);
-                    if (visMatch) visibility = visMatch[1];
-                }
-
-                // ==========================================
-                // CONSTRUCT MESSAGE OBJECT
-                // ==========================================
-                const message = {
+                messages.push({
                     message_type: messageType,
                     message_subtype: messageSubtype,
                     content_text: content,
-                    timestamp: timestamp,
+                    timestamp,
                     created_by: author,
-                    author: author, // Duplicate for compatibility
-                    visibility: visibility,
+                    author,   // kept for compatibility
+                    visibility,
                     extracted_from: 'oracle_listview_messages_page'
-                };
+                });
 
-                messages.push(message);
-
-                console.log(`[SR Extractor] ✓ ${messageType} by ${author} - "${content.substring(0, 60)}..."`);
+                console.log(`[SR Extractor] ✓ ${messageType} | ${author} | "${content.substring(0, 60)}..."`);
 
             } catch (err) {
-                console.warn('[SR Extractor] Failed to extract message:', err);
+                console.warn('[SR Extractor] Failed to extract item:', err);
             }
         }
 
-        // ==========================================
-        // DEDUPLICATE MESSAGES
-        // ==========================================
-        const uniqueMessages = [];
+        // ── DEDUPLICATE ─────────────────────────────────────────────────────
         const seen = new Set();
-
-        for (const msg of messages) {
-            // Create unique key from content + timestamp
+        const unique = messages.filter(msg => {
             const key = `${msg.content_text.substring(0, 100)}_${msg.timestamp || 'no-time'}`;
+            if (seen.has(key)) return false;
+            seen.add(key);
+            return true;
+        });
 
-            if (!seen.has(key)) {
-                seen.add(key);
-                uniqueMessages.push(msg);
-            }
-        }
-
-        console.log(`[SR Extractor] ✅ Extracted ${uniqueMessages.length} unique messages`);
-        return uniqueMessages;
+        console.log(`[SR Extractor] ✅ Extracted ${unique.length} unique messages`);
+        return unique;
     }
 
 

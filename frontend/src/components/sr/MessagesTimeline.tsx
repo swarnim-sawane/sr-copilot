@@ -21,17 +21,14 @@ interface MessagesTimelineProps {
 
 function formatTimestamp(timestamp?: string): string {
   if (!timestamp) return '';
-  try {
-    const date = new Date(timestamp);
-    return date.toLocaleString('en-US', {
-      month: 'short',
-      day: 'numeric',
-      hour: '2-digit',
-      minute: '2-digit',
-    });
-  } catch {
-    return timestamp;
-  }
+  const date = new Date(timestamp);
+  if (isNaN(date.getTime())) return '';
+  return date.toLocaleString('en-US', {
+    month: 'short',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
 }
 
 function getMessageIcon(type?: string) {
@@ -74,7 +71,22 @@ export function MessagesTimeline({
     );
   }
 
-  const visibleMessages = isExpanded ? messages : messages.slice(0, maxVisible);
+  // ✅ Fixed
+const sortedMessages = [...messages].sort((a, b) => {
+    const ta = a.timestamp ? new Date(a.timestamp).getTime() : 0;
+    const tb = b.timestamp ? new Date(b.timestamp).getTime() : 0;
+
+    // If both have timestamps, sort newest first
+    if (ta !== 0 && tb !== 0) return tb - ta;
+
+    // ✅ Fallback: use original array index (newest = highest index)
+    // messages without timestamps preserve insertion order reversed
+    const ia = messages.indexOf(a);
+    const ib = messages.indexOf(b);
+    return ib - ia; // higher index = newer = comes first
+});
+
+  const visibleMessages = isExpanded ? sortedMessages : sortedMessages.slice(0, maxVisible);
   const hasMore = messages.length > maxVisible;
 
   const toggleMessageExpand = (id: string) => {
