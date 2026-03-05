@@ -220,12 +220,18 @@ export function SRConversationPage() {
     }
 
     try {
-      const timelineText = sr.messages
+      const timelineText = [...sr.messages]
+        .sort((a: any, b: any) => {
+          const ta = a.timestamp ? new Date(a.timestamp).getTime() : 0;
+          const tb = b.timestamp ? new Date(b.timestamp).getTime() : 0;
+          if (ta === 0 && tb === 0) return 0;
+          return tb - ta;
+        })
         .map((msg: any, index: number) => {
-          const timestamp = msg.created_date
-            ? new Date(msg.created_date).toLocaleString()
+          const timestamp = msg.timestamp
+            ? new Date(msg.timestamp).toLocaleString()
             : 'N/A';
-          const author = msg.created_by || 'Unknown';
+          const author = msg.author || 'Unknown';
           const content = msg.content_text || msg.content || '';
 
           return `[${index + 1}] ${timestamp} - ${author}\n${content}\n`;
@@ -582,7 +588,14 @@ export function SRConversationPage() {
                 </Card>
               ) : (
                 <div className="space-y-3">
-                  {sr.messages.map((m: any, i: number) => (
+                  {[...sr.messages]
+                  .sort((a: any, b: any) => {
+                    const ta = a.timestamp ? new Date(a.timestamp).getTime() : 0;
+                    const tb = b.timestamp ? new Date(b.timestamp).getTime() : 0;
+                    if (ta === 0 && tb === 0) return 0;
+                    return tb - ta;
+                  })
+                  .map((m: any, i: number) => (
                     <div key={i} className="relative pl-8 pb-3 last:pb-0 group">
                       <div className="absolute left-0 top-2 w-3 h-3 rounded-full bg-primary ring-4 ring-background shadow-sm" />
                       {i < sr.messages.length - 1 && (

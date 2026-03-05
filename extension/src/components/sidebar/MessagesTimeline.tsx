@@ -21,17 +21,14 @@ interface MessagesTimelineProps {
 
 function formatTimestamp(timestamp?: string): string {
   if (!timestamp) return '';
-  try {
-    const date = new Date(timestamp);
-    return date.toLocaleString('en-US', {
-      month: 'short',
-      day: 'numeric',
-      hour: '2-digit',
-      minute: '2-digit',
-    });
-  } catch {
-    return timestamp;
-  }
+  const date = new Date(timestamp);
+  if (isNaN(date.getTime())) return '';
+  return date.toLocaleString('en-US', {
+    month: 'short',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
 }
 
 function getMessageIcon(type?: string) {
@@ -74,7 +71,13 @@ export function MessagesTimeline({
     );
   }
 
-  const visibleMessages = isExpanded ? messages : messages.slice(0, maxVisible);
+  const sortedMessages = [...messages].reverse().sort((a, b) => {
+    const ta = a.timestamp ? new Date(a.timestamp).getTime() : 0;
+    const tb = b.timestamp ? new Date(b.timestamp).getTime() : 0;
+    if (ta === 0 && tb === 0) return 0;
+    return tb - ta;
+  });
+  const visibleMessages = isExpanded ? sortedMessages : sortedMessages.slice(0, maxVisible);
   const hasMore = messages.length > maxVisible;
 
   const toggleMessageExpand = (id: string) => {

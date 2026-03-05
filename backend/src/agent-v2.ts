@@ -1,6 +1,6 @@
 // backend/agent-v2.ts
 import { TOOLS, Tool } from './tools.js';
-import { embedText } from './llm.js';
+import { isSystemMessage } from './llm.js';
 import { extractIssueFromSR, buildSlackQuery, shouldUseSlack } from './issue-extractor.js';
 // Add Groq import
 import { Groq } from 'groq-sdk';
@@ -48,7 +48,8 @@ export class Agent {
     private ollamaUrl: string;
     private ollamaModel: string;
     private userSelectedProduct?: string;
-    private useGroq: boolean = false; // ✅ ADD THIS
+    private useGroq: boolean = false;
+    private _cachedSearchQuery: string | null = null;
 
     constructor(srData: any) {
         this.srData = srData;
@@ -91,7 +92,67 @@ export class Agent {
                 gathered: {}
             };
 
-            // Step 2: Execute tools in sequence
+            // Step 2a: Detect Slack links already posted in SR — inject directly, skip search
+            const slackPattern = /https:\/\/[a-z-]+\.slack\.com\/archives\/[A-Z0-9]+\/p\d+/g;
+            const slackLinkMsgs = (context.messages as any[]).filter(m =>
+                slackPattern.test(m.content_text || '')
+            );
+            slackPattern.lastIndex = 0; // reset after test()
+
+            if (slackLinkMsgs.length > 0) {
+                const allMessages = this.srData.messages || [];
+                const links = slackLinkMsgs.flatMap(m => {
+                    const urls = (m.content_text || '').match(slackPattern) || [];
+                    return urls.map((url: string) => {
+                        const strippedText = (m.content_text || '')
+                            .replace(url, '')
+                            .replace(/https?:\/\/\S+/g, '')
+                            .trim();
+
+                        let contextText = strippedText;
+                        if (strippedText.length < 30) {
+                            const msgIndex = allMessages.findIndex(
+                                (x: any) => (x.content_text || '').includes(url)
+                            );
+                            const candidates = [allMessages[msgIndex - 1], allMessages[msgIndex + 1]]
+                                .filter(Boolean)
+                                .filter((x: any) =>
+                                    !isSystemMessage(x) &&
+                                    (x.content_text || '').trim().length > 40
+                                )
+                                .sort((a: any, b: any) =>
+                                    (b.content_text || '').length - (a.content_text || '').length
+                                );
+                            contextText = candidates[0]
+                                ? `"${(candidates[0].content_text || '').substring(0, 300).trim()}"`
+                                : 'Engineer posted this Slack thread while investigating the SR';
+                        }
+
+                        return {
+                            url,
+                            channel: url.match(/archives\/([A-Z0-9]+)/)?.[1] ?? 'unknown',
+                            postedBy: m.author || 'unknown',
+                            text: contextText.substring(0, 300)
+                        };
+                    });
+                });
+
+                console.log(`[Agent] Found ${links.length} Slack link(s) in SR — skipping search`);
+                onThought(`💬 Found existing Slack discussion linked in SR`);
+                context.gathered['search_slack'] = {
+                    success: true,
+                    data: { query: '(linked in SR)', found: links.length, messages: links }
+                };
+                plan.actions = plan.actions.filter((a: any) => {
+                    if (a.tool === 'search_slack') {
+                        console.log('[Agent] Skipping search_slack — link already found in SR');
+                        return false;
+                    }
+                    return true; // keep search_web, search_timeline, etc.
+                });
+            }
+
+            // Step 2b: Execute tools in sequence
             for (const action of plan.actions) {
                 const tool = TOOLS.find(t => t.name === action.tool);
                 if (!tool) {
@@ -103,6 +164,18 @@ export class Agent {
                 onThought(`🔧 ${action.reason || `Using ${action.tool}`}...`);
                 onToolUse(action.tool, action.parameters);
                 await this.delay(200);
+
+                // Validate required params are non-empty before calling tool
+                const missingOrEmpty = tool.parameters.required?.filter((key: string) => {
+                    const val = action.parameters[key];
+                    return val === undefined || val === null || String(val).trim() === '';
+                });
+                if (missingOrEmpty && missingOrEmpty.length > 0) {
+                    console.warn(`[Agent] Skipping ${action.tool} — required params empty: ${missingOrEmpty.join(', ')}`);
+                    onThought(`⚠️ Skipping ${action.tool} — LLM didn't provide a search query, will use SR data directly`);
+                    context.gathered[action.tool] = { failed: true, error: `Required params missing/empty: ${missingOrEmpty.join(', ')}` };
+                    continue;
+                }
 
                 try {
                     const result = await tool.execute(action.parameters, context);
@@ -128,12 +201,41 @@ export class Agent {
                     await this.delay(300);
                 } catch (error: any) {
                     console.error(`[Agent] Tool ${action.tool} error:`, error);
-                    onThought(`⚠️ ${action.tool} failed: ${error.message}`);
-                    // Continue with other tools
+                    const isNetworkErr = error.message?.includes('Timeout') || error.message?.includes('fetch') || error.message?.includes('ECONNREFUSED');
+                    onThought(`⚠️ ${action.tool} unavailable (${isNetworkErr ? 'network offline' : error.message})`);
+                    context.gathered[action.tool] = { failed: true, error: error.message };
                 }
             }
 
-            // Step 3: Synthesize final answer
+            // Step 3: If all external tools failed, run local fallbacks
+            const hasUsefulData = Object.values(context.gathered).some(
+                (r: any) => r && !r.failed && !r.error
+            );
+
+            if (!hasUsefulData) {
+                console.log('[Agent] All external tools failed — running local fallback tools');
+                onThought('🔄 External tools unavailable, analyzing SR data directly...');
+
+                const localFallbacks = ['get_sr_summary', 'search_timeline', 'extract_technical_details'];
+                for (const toolName of localFallbacks) {
+                    const tool = TOOLS.find(t => t.name === toolName);
+                    if (!tool) continue;
+                    try {
+                        const params = toolName === 'search_timeline'
+                            ? { query: question, sr_number: context.srNumber }
+                            : { include_timeline: true };
+                        const result = await tool.execute(params, context);
+                        if (result && !result.error) {
+                            context.gathered[toolName] = result;
+                            console.log(`[Agent] ✅ Local fallback ${toolName} succeeded`);
+                        }
+                    } catch (e: any) {
+                        console.warn(`[Agent] Local fallback ${toolName} also failed:`, e.message);
+                    }
+                }
+            }
+
+            // Step 4: Synthesize final answer
             onThought("✨ Synthesizing answer...");
             await this.delay(200);
 
@@ -147,72 +249,243 @@ export class Agent {
         }
     }
 
+    // Returns only meaningful SR messages, filtered using llm.ts's battle-tested logic
+    private getCleanMessages(): any[] {
+        return (this.srData.messages || []).filter((m: any) => {
+            if (isSystemMessage(m)) return false;
+            return (m.content_text || '').trim().length > 40;
+        });
+    }
+
+    // Single-shot LLM call to generate a precise search query from real SR content
+    private async generateSearchQuery(): Promise<string> {
+        if (this._cachedSearchQuery) return this._cachedSearchQuery;
+
+        const cleanMessages = this.getCleanMessages();
+        const conversationSnippet = cleanMessages
+            .slice(0, 8)
+            .map((m: any) => {
+                const role = (m.author || '').includes('@oracle.com') ? 'ENGINEER' : 'CUSTOMER';
+                return `[${role}]: ${(m.content_text || '').substring(0, 300).trim()}`;
+            })
+            .join('\n---\n');
+
+        const prompt = `You are an Oracle Support engineer generating a Slack search query.
+
+ORACLE SR CONTEXT:
+- Product: ${this.srData.product || 'Unknown'}
+- Title: ${this.srData.title || 'Unknown'}
+
+ACTUAL SR CONVERSATION:
+${conversationSnippet || 'No messages available'}
+
+OUTPUT RULES (STRICT):
+- Output ONLY 3-5 technical keywords as a search query
+- Focus on what the CUSTOMER cannot do or what is broken
+- Use Oracle product/feature names where applicable
+- NO sentences, NO punctuation, NO explanations, NO quotes
+- Example good output: rename label redwood visual builder
+- Example bad output: "service request messages" or "number4 start date"
+
+YOUR QUERY:`;
+
+        try {
+            let raw = '';
+            if (this.useGroq && groq) {
+                const res = await groq.chat.completions.create({
+                    model: GROQ_MODEL,
+                    messages: [{ role: 'user', content: prompt }],
+                    temperature: 0,
+                    max_tokens: 25,
+                });
+                raw = res.choices[0]?.message?.content?.trim() || '';
+            } else {
+                const res = await fetch(`${this.ollamaUrl}/api/generate`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        model: this.ollamaModel,
+                        prompt,
+                        stream: false,
+                        options: { temperature: 0, num_predict: 25 }
+                    })
+                });
+                if (res.ok) {
+                    const data = await res.json() as any;
+                    raw = data.response?.trim() || '';
+                }
+            }
+
+            const words = raw.split(/\s+/).filter((w: string) => w.length > 0);
+            const isGarbage = (
+                words.length < 2 || words.length > 7 ||
+                /\d{2}\/\d{2}\/\d{4}/.test(raw) ||
+                /number\d+|sr\s*\d+|start\s*date/i.test(raw) ||
+                /^(search|find|look|get|show)/i.test(raw)
+            );
+
+            if (!isGarbage) {
+                console.log(`[Agent] ✅ Generated search query: "${raw}"`);
+                this._cachedSearchQuery = raw;
+                return raw;
+            }
+            console.warn(`[Agent] ⚠️ Query failed validation: "${raw}" — using title fallback`);
+        } catch (e: any) {
+            console.warn('[Agent] generateSearchQuery failed:', e.message);
+        }
+
+        // Fallback: strip noise from SR title
+        const titleWords = (this.srData.title || '')
+            .toLowerCase()
+            .replace(/\b(please|review|sr|service|request|oracle|issue|problem|the|a|an|in|on|at|for|with|to|of)\b/g, '')
+            .replace(/\s+/g, ' ').trim()
+            .split(' ')
+            .filter((w: string) => w.length > 3)
+            .slice(0, 5);
+
+        const fallback = titleWords.join(' ') || 'Oracle Fusion extension';
+        this._cachedSearchQuery = fallback;
+        console.log(`[Agent] Using title fallback query: "${fallback}"`);
+        return fallback;
+    }
+
+    // Builds a more specific web search query by upgrading the base query with error codes / bug IDs found in SR messages
+    private async generateWebQuery(): Promise<string> {
+        const baseQuery = await this.generateSearchQuery(); // reuses cache
+
+        const allText = this.getCleanMessages()
+            .map((m: any) => m.content_text || '')
+            .join(' ');
+
+        // Bug ID is the most precise anchor — use site: operator to force Oracle results
+        const bugMatch = allText.match(/Bug\s+(\d{7,})/i);
+        if (bugMatch) {
+            const query = `"${bugMatch[0]}" site:oracle.com OR site:community.oracle.com`;
+            console.log(`[Agent] Bug-anchored web query: "${query}"`);
+            return query;
+        }
+
+        // ORA- error codes are the next best anchor
+        const oraMatch = allText.match(/ORA-\d{4,5}/);
+        if (oraMatch) {
+            const query = `${oraMatch[0]} ${baseQuery} oracle`;
+            console.log(`[Agent] ORA-code web query: "${query}"`);
+            return query;
+        }
+
+        // Fallback: base query + product name
+        const product = this.srData.product || '';
+        return product ? `${baseQuery} ${product} oracle` : `${baseQuery} oracle`;
+    }
+
     private async planActions(question: string, userSelectedProduct?: string): Promise<AgentPlan> {
-        const toolDescriptions = TOOLS.map(t =>
-            `- ${t.name}: ${t.description}`
-        ).join('\n');
+        const cleanMessages = this.getCleanMessages();
+
+        const customerMessages = cleanMessages.filter((m: any) =>
+            !(m.author || '').toLowerCase().includes('@oracle.com')
+        );
+        const engineerMessages = cleanMessages.filter((m: any) =>
+            (m.author || '').toLowerCase().includes('@oracle.com')
+        );
+
+        const contextMessages = [
+            customerMessages[0],
+            customerMessages.slice(-1)[0],
+            engineerMessages.slice(-1)[0],
+        ].filter(Boolean);
+
+        const messageContext = contextMessages.length > 0
+            ? contextMessages.map((m: any) => {
+                const role = (m.author || '').includes('@oracle.com') ? '🔧 ENGINEER' : '👤 CUSTOMER';
+                return `${role} (${m.timestamp || 'N/A'}): "${(m.content_text || '').substring(0, 250).trim()}"`;
+              }).join('\n')
+            : 'No messages available yet';
 
         const productInfo = userSelectedProduct && userSelectedProduct !== 'auto'
-            ? `\n**User Selected Product:** ${userSelectedProduct}`
-            : '';
+            ? `\n- User-Selected Product: ${userSelectedProduct}` : '';
 
-        // ✅ NEW: Pre-calculate the smart search query
-        const issue = extractIssueFromSR(this.srData, userSelectedProduct);
-        const suggestedQuery = buildSlackQuery(issue);
+        const toolDescriptions = TOOLS.map(t => `- ${t.name}: ${t.description}`).join('\n');
 
-        // ✅ NEW: Add this section to the prompt
-        const analysisContext = `
-**Technical Context (Auto-Detected):**
-- Technology: ${issue.technology}
-- Error Codes: ${issue.errorCodes.join(', ') || 'None'}
-- Key Terms: ${issue.keywords.join(', ')}
-- SUGGESTED SEARCH QUERY: "${suggestedQuery}"
-(Strongly recommended: use "${suggestedQuery}" for Slack/Web searches instead of generic terms or file names)`;
+        const planningPrompt = `You are an AI agent for Oracle Support. You help engineers analyze service requests.
 
-        const planningPrompt = `You are an AI agent helping with Oracle Support ticket analysis.
-
-**Available Tools:**
-${toolDescriptions}
-
-**SR Context:**
+## SR DETAILS
 - SR Number: ${this.srData.sr_number}
 - Title: ${this.srData.title || 'Unknown'}
-- Product: ${this.srData.product || 'Unknown'}${productInfo}${analysisContext} 
+- Product: ${this.srData.product || 'Unknown'}${productInfo}
 - Status: ${this.srData.status || 'Unknown'}
+- Severity: ${this.srData.severity || 'Unknown'}
+- Total Messages: ${(this.srData.messages || []).length}
 
-**User Question:** ${question}
+## KEY CONVERSATION (system messages filtered)
+${messageContext}
 
-**IMPORTANT:**
-1. If the "SUGGESTED SEARCH QUERY" above looks relevant, USE IT for 'search_slack' and 'search_web'.
-2. Do NOT search for file names (e.g., "file.har") unless explicitly asked.
-3. Search for the ACTUAL ERROR (e.g., "Share dialog loading indefinitely").
+## AVAILABLE TOOLS
+${toolDescriptions}
 
-**Instructions:**
-Create a step-by-step plan of which tools to use and in what order to answer the question.
-Keep the plan simple and focused - typically 1-3 tools maximum.
-Only use tools that are absolutely necessary.
+## ENGINEER'S QUESTION
+"${question}"
 
-Output valid JSON only (no markdown, no explanations):
+## INSTRUCTIONS
+Select the minimum tools needed to answer the question. For Slack searches:
+- Set query to empty string "" (the system will inject the correct query automatically)
+- Do NOT include a channel unless you are CERTAIN it exists
+
+Output valid JSON only:
 {
-  "summary": "Brief 1-sentence plan description",
+  "summary": "one sentence plan",
   "actions": [
-    { "tool": "tool_name", "parameters": {...}, "reason": "why this tool" }
+    { "tool": "tool_name", "parameters": {}, "reason": "why" }
   ]
 }`;
 
+        let plan: AgentPlan;
         try {
-            // ✅ ROUTE TO GROQ OR OLLAMA
             if (this.useGroq && groq) {
                 console.log('[Agent] Using Groq for planning');
-                return await this.planWithGroq(planningPrompt);
+                plan = await this.planWithGroq(planningPrompt);
             } else {
                 console.log('[Agent] Using Ollama for planning');
-                return await this.planWithOllama(planningPrompt);
+                plan = await this.planWithOllama(planningPrompt);
             }
         } catch (error: any) {
             console.warn('[Agent] Planning failed, using fallback:', error.message);
             return this.fallbackPlan(question, userSelectedProduct);
         }
+
+        // Post-process: always force-inject the generated query — never trust LLM for search params
+        const searchQuery = await this.generateSearchQuery();
+        const webQuery = await this.generateWebQuery(); // upgraded with error codes
+        const issue = extractIssueFromSR(this.srData, userSelectedProduct);
+
+        const VALID_CHANNELS = new Set([
+            'help-vbstudio', 'help-visualbuilder', 'help-fusion', 'help-hcm',
+            'help-oci', 'help-redwood', 'help-scm', 'help-vbcs',
+            'help-procurement', 'help-integration', 'help-apex',
+        ]);
+
+        plan.actions = plan.actions.map(action => {
+            if (action.tool === 'search_slack') {
+                action.parameters.query = searchQuery;
+                if (action.parameters.channel && !VALID_CHANNELS.has(action.parameters.channel)) {
+                    console.warn(`[Agent] Removing invalid channel: "${action.parameters.channel}"`);
+                    delete action.parameters.channel;
+                }
+                if (!action.parameters.channel && issue.suggestedChannels.length > 0) {
+                    action.parameters.channel = issue.suggestedChannels[0];
+                }
+            }
+            if (action.tool === 'search_web') {
+                action.parameters.query = webQuery;
+                console.log(`[Agent] Web query set to: "${webQuery}"`);
+            }
+            return action;
+        });
+
+        console.log('[Agent] Post-processed plan:', plan.actions.map(a => ({
+            tool: a.tool, query: a.parameters?.query, channel: a.parameters?.channel ?? '(global)'
+        })));
+
+        return plan;
     }
 
     // ✅ NEW: Planning with Groq
@@ -490,51 +763,95 @@ Output valid JSON only (no markdown, no explanations):
     }
 
     private async synthesizeAnswer(question: string, context: AgentContext): Promise<string> {
-        // Filter out empty or error-only results
         const validGathered = Object.entries(context.gathered)
-            .filter(([_, result]) => result && !result.error)
+            .filter(([_, result]) => result && !result.failed)
             .map(([tool, result]) => {
-                // Simplify result for better context
                 const simplified = this.simplifyResult(result);
-                return `**${tool}:**\n${JSON.stringify(simplified, null, 2)}`;
+                return `### ${tool}\n${JSON.stringify(simplified, null, 2)}`;
             })
             .join('\n\n');
 
-        // If no data was gathered, provide a simple response
+        const cleanMessages = this.getCleanMessages();
+        const meaningfulCustomerMsgs = cleanMessages.filter((m: any) => {
+            const isCustomer = !(m.author || '').includes('@oracle.com');
+            const hasContent = (m.content_text || '').trim().length > 60;
+            const isNoise = /contact information|has changed|please review|respond as needed/i
+                .test(m.content_text || '');
+            return isCustomer && hasContent && !isNoise;
+        });
+        const customerProblem = meaningfulCustomerMsgs
+            .sort((a: any, b: any) => (b.content_text || '').length - (a.content_text || '').length)
+            [0]?.content_text?.substring(0, 500) || '';
+
+        const engineerDiagnosis = cleanMessages
+            .filter((m: any) =>
+                (m.author || '').includes('@oracle.com') &&
+                (m.content_text || '').length > 80 &&
+                !/please review|checking with internal/i.test(m.content_text || '')
+            )
+            .sort((a: any, b: any) => (b.content_text || '').length - (a.content_text || '').length)
+            [0]?.content_text?.substring(0, 400) || '';
+
         if (!validGathered) {
-            return `I searched for information about your question but didn't find relevant details in the current SR data. Could you rephrase or ask something more specific?`;
+            const rawContext = cleanMessages.slice(0, 10)
+                .map((m: any, i: number) =>
+                    `[${i + 1}] ${m.author || 'Unknown'} (${m.timestamp || 'no time'}): ${(m.content_text || '').substring(0, 300)}`)
+                .join('\n\n');
+
+            const directPrompt = `You are an experienced Oracle Support engineer analyzing SR ${context.srNumber}.
+
+**Engineer's Question:** ${question}
+**SR Title:** ${context.title} | **Product:** ${context.product} | **Status:** ${context.status || 'Unknown'}
+
+**SR Messages (system messages filtered):**
+${rawContext}
+
+Note: External search tools were unavailable. Answer using only the SR data above.
+Write as a senior engineer briefing a colleague — direct, specific, under 350 words.`;
+
+            try {
+                if (this.useGroq && groq) {
+                    return await this.synthesizeWithGroq(directPrompt);
+                } else {
+                    return await this.synthesizeWithOllama(directPrompt);
+                }
+            } catch (err) {
+                return this.createFallbackAnswer(question, context);
+            }
         }
 
-        const synthesisPrompt = `You are a helpful AI assistant analyzing an Oracle Support ticket.
+        const synthesisPrompt = `You are an experienced Oracle Support engineer reviewing SR ${context.srNumber}.
 
-**User Question:** ${question}
+## SR SNAPSHOT
+- Product: ${context.product} | Status: ${context.status}
+- Title: ${context.title}
+- Customer's Core Problem: "${customerProblem.substring(0, 400)}"
+- Last Engineer Action: "${engineerDiagnosis.substring(0, 300)}"
 
-**Information Gathered from Tools:**
+## ENGINEER'S QUESTION
+"${question}"
+
+## DATA GATHERED FROM TOOLS
 ${validGathered}
 
-**SR Context:**
-- Title: ${context.title}
-- Product: ${context.product}
-- Status: ${context.status || 'Unknown'}
-- Total Messages: ${context.messages.length}
-- Total Files: ${context.files.length}
+## HOW TO RESPOND
+Write as a senior Oracle engineer briefing a colleague. Be direct and specific.
 
-**Special Instructions for Slack Results:**
-If the gathered information includes Slack search results:
-1. Format them as a clear list with channel names
-2. Include clickable links to the discussions
-3. Summarize the key points from the discussions
-4. Suggest which discussions seem most relevant
+1. **Start with a one-line answer** to the question
+2. **Slack results** (if present): List each thread with channel, author, key snippet, and link:
+   > 📌 **#channel-name** | @username: "key snippet..." → [View thread](url)
+3. **Web results** (if present) — STRICT RULES: Show MAX 3. Skip tutorials, "getting started" pages, LinkedIn, YouTube.
+   PRIORITIZE: Oracle bug tracker → docs.oracle.com → community.oracle.com → forums.oracle.com
+   If a Bug ID is confirmed from Slack, only show web results that mention that exact Bug ID or its patch.
+   Format each as: 🌐 **[Title](url)** — one sentence on WHY it's specific to this SR (not what the page is generally about)
+4. **Bug ID found**: If a Bug ID appears in Slack or web results, highlight it prominently as the likely root cause.
+5. **SR Context**: Connect the data to what's happening in this SR
+6. **Next Steps**: 1-3 concrete actions to take now
+7. If the feature/ask is not possible: state clearly + suggest alternatives (Idea Labs, UIT, workaround)
 
-**Instructions:**
-Provide a clear, concise and structured answer that:
-1. Directly addresses the user's question
-2. References specific data from the gathered information
-3. Uses markdown formatting for better readability
-4. Uses a helpful, conversational tone
-5. Mentions if you need more information to fully answer
+Use markdown. No generic filler. Max 400 words.
 
-Answer:`;
+Response:`;
 
         try {
             // ✅ ROUTE TO GROQ OR OLLAMA

@@ -323,6 +323,14 @@ Bad queries: "SR3-12345", "this SR", "the issue"`,
             required: ['query']
         },
         execute: async (params: any, context: any) => {
+            if (!params.query || !params.query.trim()) {
+                console.warn('[Tool: search_slack] Blocked empty query');
+                return {
+                    success: false,
+                    error: 'Empty query — nothing to search for in Slack.',
+                    data: { messages: [], found: 0 }
+                };
+            }
             if (params.query.match(/SR\d+-\d+/i)) {
                 return {
                     success: false,
@@ -498,17 +506,43 @@ Bad queries: "SR3-12345", "this SR", "the issue"`,
 
                 const data = await response.json() as SerpApiResponse;
 
+                const NOISE_DOMAINS = ['youtube.com', 'linkedin.com', 'twitter.com', 'x.com', 'slideshare.net', 'medium.com', 'reddit.com'];
+                const SIGNAL_DOMAINS = ['oracle.com', 'community.oracle.com', 'forums.oracle.com', 'docs.oracle.com', 'support.oracle.com'];
+
+                const queryLower = searchQuery.toLowerCase();
+                const queryWords = queryLower.split(' ').filter((w: string) => w.length > 3);
+
+                const ranked = (data.organic_results || [])
+                    .map(r => {
+                        const url = (r.link || '').toLowerCase();
+                        const title = (r.title || '').toLowerCase();
+                        const snippet = (r.snippet || '').toLowerCase();
+                        let score = 0;
+
+                        if (NOISE_DOMAINS.some(d => url.includes(d))) return null;
+                        if (SIGNAL_DOMAINS.some(d => url.includes(d))) score += 50;
+                        for (const word of queryWords) {
+                            if (title.includes(word)) score += 15;
+                            if (snippet.includes(word)) score += 10;
+                        }
+                        if (/bug\s*\d{7,}|ora-\d{4,}|error\s+\d{3,}/i.test(title + snippet)) score += 40;
+                        if (/workaround|fix|patch|resolution|resolved/i.test(title + snippet)) score += 20;
+                        if (/how to|tutorial|introduction|overview|getting started/i.test(title)) score -= 20;
+
+                        return { title: r.title, link: r.link, snippet: r.snippet, _score: score };
+                    })
+                    .filter(Boolean)
+                    .sort((a: any, b: any) => b._score - a._score)
+                    .slice(0, 5)
+                    .map(({ _score, ...r }: any) => r);
+
                 return {
                     success: true,
                     data: {
                         query: params.query,
                         site: params.site,
-                        results: (data.organic_results || []).map(r => ({
-                            title: r.title,
-                            link: r.link,
-                            snippet: r.snippet
-                        })),
-                        count: data.organic_results?.length || 0
+                        results: ranked,
+                        count: ranked.length
                     }
                 };
             } catch (error: any) {
