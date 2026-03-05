@@ -7,6 +7,7 @@ import { useChat } from '@/contexts/ChatContext';
 import { sendSRChatStreaming } from '@/api/api';
 import type { ChatMessage } from '@/types/sr.types';
 import ReactMarkdown from 'react-markdown';
+import remarkGfm from 'remark-gfm';
 import { Prism as SyntaxHighlighter } from 'react-syntax-highlighter';
 import { oneDark } from 'react-syntax-highlighter/dist/esm/styles/prism';
 import { formatDistanceToNow } from 'date-fns';
@@ -35,7 +36,7 @@ const SUGGESTED_PROMPTS = [
 ];
 
 export function ChatInterface({ srNumber, srTitle }: ChatInterfaceProps) {
-  const { getSession, addMessage, setLoading, updateMessage } = useChat();
+  const { getSession, addMessage, setLoading, updateMessage, clearSession } = useChat();
   const session = getSession(srNumber);
   const [input, setInput] = useState('');
   const [copiedId, setCopiedId] = useState<string | null>(null);
@@ -52,6 +53,27 @@ export function ChatInterface({ srNumber, srTitle }: ChatInterfaceProps) {
   useEffect(() => {
     scrollToBottom();
   }, [session.messages, currentThought]);
+
+  // Restore from localStorage on mount (once per srNumber)
+  useEffect(() => {
+    if (session.messages.length === 0) {
+      try {
+        const saved = localStorage.getItem(`sr_chat_${srNumber}`);
+        if (saved) {
+          const msgs: ChatMessage[] = JSON.parse(saved);
+          msgs.forEach(m => addMessage(srNumber, m));
+        }
+      } catch {}
+    }
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [srNumber]);
+
+  // Persist to localStorage whenever messages change
+  useEffect(() => {
+    if (session.messages.length > 1) {
+      localStorage.setItem(`sr_chat_${srNumber}`, JSON.stringify(session.messages.slice(-50)));
+    }
+  }, [session.messages, srNumber]);
 
   const scrollToBottom = () => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -263,9 +285,22 @@ export function ChatInterface({ srNumber, srTitle }: ChatInterfaceProps) {
             <Button
               variant="ghost"
               size="icon"
+              onClick={() => {
+                localStorage.removeItem(`sr_chat_${srNumber}`);
+                clearSession(srNumber);
+              }}
+              disabled={session.messages.length === 0}
+              className="h-8 w-8"
+              title="Clear chat history"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+            </Button>
+            <Button
+              variant="ghost"
+              size="icon"
               onClick={() => window.location.reload()}
               className="h-8 w-8"
-              title="Refresh"
+              title="Refresh page"
             >
               <RotateCcw className="h-3.5 w-3.5" />
             </Button>
@@ -439,9 +474,8 @@ export function ChatInterface({ srNumber, srTitle }: ChatInterfaceProps) {
               <span>•</span>
               <button
                 onClick={() => {
-                  if (window.confirm('Clear chat history?')) {
-                    window.location.reload();
-                  }
+                  localStorage.removeItem(`sr_chat_${srNumber}`);
+                  clearSession(srNumber);
                 }}
                 className="hover:text-destructive transition-colors flex items-center gap-1"
               >
@@ -487,6 +521,7 @@ function MessageBubble({ message, onCopy, copiedId }: MessageBubbleProps) {
           ) : (
             <div className="prose prose-sm dark:prose-invert max-w-none break-words">
               <ReactMarkdown
+                remarkPlugins={[remarkGfm]}
                 components={{
                   code({ className, children, ...props }: React.ComponentPropsWithoutRef<'code'>) {
                     const match = /language-(\w+)/.exec(className || '');
@@ -542,6 +577,26 @@ function MessageBubble({ message, onCopy, copiedId }: MessageBubbleProps) {
                   ),
                   pre: ({ children, ...props }) => (
                     <pre className="overflow-x-auto max-w-full" {...props}>{children}</pre>
+                  ),
+                  blockquote: ({ children }) => (
+                    <blockquote className="border-l-4 border-blue-400 pl-3 my-2 text-muted-foreground italic bg-blue-50 dark:bg-blue-950/30 py-1 pr-2 rounded-r">
+                      {children}
+                    </blockquote>
+                  ),
+                  table: ({ children }) => (
+                    <div className="overflow-x-auto my-3">
+                      <table className="min-w-full border-collapse border border-border text-sm">
+                        {children}
+                      </table>
+                    </div>
+                  ),
+                  th: ({ children }) => (
+                    <th className="border border-border bg-muted px-3 py-2 text-left font-semibold text-xs">
+                      {children}
+                    </th>
+                  ),
+                  td: ({ children }) => (
+                    <td className="border border-border px-3 py-2 text-xs">{children}</td>
                   ),
                 }}
               >

@@ -349,12 +349,35 @@ Bad queries: "SR3-12345", "this SR", "the issue"`,
                     limit: Math.min(params.limit || 10, 20)
                 });
 
+                // Filter out DMs/group-DMs and recycled agent answers
+                const isRecycledAgentAnswer = (text: string): boolean => {
+                    return [
+                        /\*{1,2}Root Cause\*{1,2}/i,
+                        /\*{1,2}Specific Fix\*{1,2}/i,
+                        /\*{1,2}Why the current fix\*{1,2}/i,
+                        /\*{1,2}Evidence\*{1,2}/i,
+                        /🔧 ENGINEER|👤 CUSTOMER/,
+                        /\[Tool INPUT\]|\[Tool OUTPUT\]|\[SYNTHESIS INPUT\]/,
+                        /stack trace truncated/i,
+                    ].some(p => p.test(text));
+                };
+
+                const filtered = messages.filter(msg => {
+                    const ch = msg.channel || '';
+                    if (ch.startsWith('D') || ch.startsWith('G')) return false; // DMs / group DMs
+                    if (isRecycledAgentAnswer(msg.text || '')) {
+                        console.log('[Slack] Filtered recycled agent answer from channel', ch);
+                        return false;
+                    }
+                    return true;
+                });
+
                 return {
                     success: true,
                     data: {
                         query: params.query,
-                        found: messages.length,
-                        messages: messages.map(msg => ({
+                        found: filtered.length,
+                        messages: filtered.map(msg => ({
                             text: msg.text.substring(0, 500),
                             channel: msg.channel,
                             user: msg.user,

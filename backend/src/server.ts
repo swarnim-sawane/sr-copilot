@@ -838,7 +838,8 @@ app.post('/sr/:srNumber/chat', async (req, res) => {
             })}\n\n`);
           },
           product || 'auto',
-          useGroq || false  // ✅ ADD THIS - Pass useGroq to agent
+          useGroq || false,
+          history || []
         );
 
         // Clear thoughts before streaming answer

@@ -1,5 +1,5 @@
 import { useState, useRef, useEffect } from 'react';
-import { Send, Loader2, Copy, Check, Sparkles, Trash2, Download, RotateCcw, Mic, Paperclip, Brain, Package, Zap } from 'lucide-react';
+import { Send, Loader2, Copy, Check, Sparkles, Trash2, Download, RotateCcw, Brain, Package, Zap } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Textarea } from '@/components/ui/textarea';
 import { Card } from '@/components/ui/card';
@@ -7,28 +7,25 @@ import { useChat } from '@/contexts/ChatContext';
 import { sendSRChatStreaming } from '@/api/api';
 import type { ChatMessage } from '@/types/sr.types';
 import ReactMarkdown from 'react-markdown';
+import remarkGfm from 'remark-gfm';
 import { Prism as SyntaxHighlighter } from 'react-syntax-highlighter';
 import { oneDark } from 'react-syntax-highlighter/dist/esm/styles/prism';
 import { formatDistanceToNow } from 'date-fns';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Badge } from '@/components/ui/badge';
-import { Switch } from '@/components/ui/switch';  // ✅ ADD THIS IMPORT
-
+import { Switch } from '@/components/ui/switch';
 
 interface ChatInterfaceProps {
   srNumber: string;
   srTitle?: string;
 }
 
-
-// ✅ Component message type
 interface ComponentMessage extends ChatMessage {
   type: 'component';
   componentType: 'chart' | 'table' | 'card' | 'timeline' | 'comparison';
   componentData: any;
   componentTitle?: string;
 }
-
 
 const SUGGESTED_PROMPTS = [
   'Summarize the issue',
@@ -38,9 +35,8 @@ const SUGGESTED_PROMPTS = [
   'Suggest a resolution',
 ];
 
-
 export function ChatInterface({ srNumber, srTitle }: ChatInterfaceProps) {
-  const { getSession, addMessage, setLoading, updateMessage } = useChat();
+  const { getSession, addMessage, setLoading, updateMessage, clearSession } = useChat();
   const session = getSession(srNumber);
   const [input, setInput] = useState('');
   const [copiedId, setCopiedId] = useState<string | null>(null);
@@ -52,32 +48,47 @@ export function ChatInterface({ srNumber, srTitle }: ChatInterfaceProps) {
   const [searchMode, setSearchMode] = useState<'quick' | 'deep'>('quick');
   const [streamingMessageId, setStreamingMessageId] = useState<string | null>(null);
   const [selectedProduct, setSelectedProduct] = useState<string>('auto');
-  const [useGroq, setUseGroq] = useState(false);  // ✅ NEW STATE
-
+  const [useGroq, setUseGroq] = useState(false);
 
   useEffect(() => {
     scrollToBottom();
   }, [session.messages, currentThought]);
 
+  // Restore from localStorage on mount (once per srNumber)
+  useEffect(() => {
+    if (session.messages.length === 0) {
+      try {
+        const saved = localStorage.getItem(`sr_chat_${srNumber}`);
+        if (saved) {
+          const msgs: ChatMessage[] = JSON.parse(saved);
+          msgs.forEach(m => addMessage(srNumber, m));
+        }
+      } catch {}
+    }
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [srNumber]);
+
+  // Persist to localStorage whenever messages change
+  useEffect(() => {
+    if (session.messages.length > 1) {
+      localStorage.setItem(`sr_chat_${srNumber}`, JSON.stringify(session.messages.slice(-50)));
+    }
+  }, [session.messages, srNumber]);
 
   const scrollToBottom = () => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   };
 
-
   const handleSend = async (text?: string) => {
     const messageText = text || input.trim();
     if (!messageText) return;
 
-
-    console.log('[Chat] Sending message with mode:', searchMode, 'model:', useGroq ? 'Groq' : 'Ollama', 'product:', selectedProduct);  // ✅ UPDATED LOG
-
+    console.log('[Chat] Sending message with mode:', searchMode, 'model:', useGroq ? 'Groq' : 'Ollama', 'product:', selectedProduct);
 
     setInput('');
     setThoughts([]);
     setCurrentThought('');
     setIsThinking(false);
-
 
     const userMsg: ChatMessage = {
       id: Date.now().toString(),
@@ -86,20 +97,16 @@ export function ChatInterface({ srNumber, srTitle }: ChatInterfaceProps) {
       timestamp: new Date().toISOString(),
     };
 
-
     addMessage(srNumber, userMsg);
     setLoading(srNumber, true);
 
-
     const aiMsgId = (Date.now() + 1).toString();
     setStreamingMessageId(aiMsgId);
-
 
     try {
       const allMessages = [...session.messages, userMsg];
       let accumulatedContent = '';
       let hasStartedStreaming = false;
-
 
       await sendSRChatStreaming(
         srNumber,
@@ -107,7 +114,7 @@ export function ChatInterface({ srNumber, srTitle }: ChatInterfaceProps) {
         allMessages,
         searchMode,
         selectedProduct,
-        useGroq,  // ✅ PASS useGroq FLAG
+        useGroq,
         (chunk: string) => {
           if (!hasStartedStreaming) {
             const aiMsg: ChatMessage = {
@@ -127,21 +134,16 @@ export function ChatInterface({ srNumber, srTitle }: ChatInterfaceProps) {
         },
         (thought: string) => {
           if (thought === '') {
-            console.log('[Chat] Clearing thoughts');
             setThoughts([]);
             setCurrentThought('');
             setIsThinking(false);
           } else {
-            console.log('[Chat] 💭 Thought received:', thought);
             setThoughts((prev) => [...prev, thought]);
             setCurrentThought(thought);
             setIsThinking(true);
           }
         },
         (component: any) => {
-          console.log('[Chat] 📊 Component received:', component);
-
-
           const compMsg: ComponentMessage = {
             id: `comp-${Date.now()}`,
             role: 'assistant',
@@ -152,8 +154,6 @@ export function ChatInterface({ srNumber, srTitle }: ChatInterfaceProps) {
             componentData: component.data,
             componentTitle: component.title
           };
-
-
           addMessage(srNumber, compMsg as any);
         },
         () => {
@@ -183,7 +183,6 @@ export function ChatInterface({ srNumber, srTitle }: ChatInterfaceProps) {
         }
       );
 
-
     } catch (e: any) {
       const aiMsg: ChatMessage = {
         id: aiMsgId,
@@ -200,19 +199,16 @@ export function ChatInterface({ srNumber, srTitle }: ChatInterfaceProps) {
     }
   };
 
-
   const handleCopy = async (text: string, id: string) => {
     await navigator.clipboard.writeText(text);
     setCopiedId(id);
     setTimeout(() => setCopiedId(null), 2000);
   };
 
-
   const handleExport = () => {
     const chatText = session.messages
       .map(m => `[${m.role.toUpperCase()}] ${new Date(m.timestamp).toLocaleString()}\n${m.content}\n`)
       .join('\n---\n\n');
-
 
     const blob = new Blob([chatText], { type: 'text/plain' });
     const url = URL.createObjectURL(blob);
@@ -223,7 +219,6 @@ export function ChatInterface({ srNumber, srTitle }: ChatInterfaceProps) {
     URL.revokeObjectURL(url);
   };
 
-
   const handleKeyDown = (e: React.KeyboardEvent) => {
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
@@ -231,148 +226,52 @@ export function ChatInterface({ srNumber, srTitle }: ChatInterfaceProps) {
     }
   };
 
-
   return (
     <div className="flex flex-col h-full bg-background">
-      {/* CSS Animations - SAME AS BEFORE */}
       <style>{`
         @keyframes slideInUp {
-          from {
-            opacity: 0;
-            transform: translateY(8px);
-          }
-          to {
-            opacity: 1;
-            transform: translateY(0);
-          }
+          from { opacity: 0; transform: translateY(8px); }
+          to { opacity: 1; transform: translateY(0); }
         }
-
         @keyframes fadeIn {
-          from {
-            opacity: 0;
-          }
-          to {
-            opacity: 1;
-          }
+          from { opacity: 0; }
+          to { opacity: 1; }
         }
-
-        @keyframes fadeOut {
-          from {
-            opacity: 1;
-          }
-          to {
-            opacity: 0;
-          }
-        }
-
         @keyframes pulse {
-          0%, 100% {
-            opacity: 1;
-          }
-          50% {
-            opacity: 0.5;
-          }
+          0%, 100% { opacity: 1; }
+          50% { opacity: 0.5; }
         }
-
-        .thought-text {
-          animation: fadeIn 0.3s ease-out;
-        }
-
-        .thought-container {
-          animation: fadeIn 0.2s ease-out;
-        }
-
+        .thought-text { animation: fadeIn 0.3s ease-out; }
+        .thought-container { animation: fadeIn 0.2s ease-out; }
         .thinking-dot {
           animation: pulse 1.4s ease-in-out infinite;
         }
-
-        .thinking-dot:nth-child(2) {
-          animation-delay: 0.2s;
-        }
-
-        .thinking-dot:nth-child(3) {
-          animation-delay: 0.4s;
-        }
-
+        .thinking-dot:nth-child(2) { animation-delay: 0.2s; }
+        .thinking-dot:nth-child(3) { animation-delay: 0.4s; }
         @keyframes shimmer {
-          0% {
-            background-position: -200% 0;
-          }
-          100% {
-            background-position: 200% 0;
-          }
+          0% { background-position: -200% 0; }
+          100% { background-position: 200% 0; }
         }
-
         .shimmer {
           background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.1), transparent);
           background-size: 200% 100%;
           animation: shimmer 2s infinite;
         }
-
-        .chat-messages-container {
-          overflow-x: hidden;
-          overflow-y: auto;
-          word-wrap: break-word;
-          overflow-wrap: break-word;
-        }
-
-        .chat-messages-container * {
-          max-width: 100%;
-        }
-
-        .thought-container,
-        .message-bubble {
-          max-width: 85%;
-          word-break: break-word;
-          overflow-wrap: break-word;
-        }
-
-        .chat-messages-container pre {
-          overflow-x: auto;
-          max-width: 100%;
-        }
-
-        .chat-messages-container code {
-          word-break: break-all;
-          overflow-wrap: break-word;
-        }
-
-        .chat-messages-container a {
-          word-break: break-all;
-          overflow-wrap: break-word;
-        }
-
-        .chat-messages-container ul,
-        .chat-messages-container ol {
-          padding-left: 1.5rem;
-        }
       `}</style>
 
-
-      {/* Header */}
-      <div className="flex-shrink-0 p-4 border-b border-border bg-card">
-        <div className="flex items-center justify-between">
-          <div className="flex-1">
-            <h2 className="text-sm font-semibold flex items-center gap-2">
-              <Sparkles className="h-4 w-4 text-primary" />
-              AI Assistant
-              {/* ✅ NEW: Model Badge */}
-              <Badge variant={useGroq ? "default" : "secondary"} className="text-[10px] px-1.5 py-0">
-                {useGroq ? (
-                  <>
-                    <Zap className="h-2.5 w-2.5 mr-0.5" />
-                    Groq
-                  </>
-                ) : (
-                  'Ollama'
-                )}
-              </Badge>
-            </h2>
-            {srTitle && (
-              <p className="text-xs text-muted-foreground mt-0.5 line-clamp-1">{srTitle}</p>
-            )}
+      {/* ✅ CLEANED UP: Minimal Header */}
+      <div className="flex-shrink-0 px-4 py-3 border-b border-border">
+        <div className="flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2 min-w-0 flex-1">
+            <Sparkles className="h-4 w-4 text-primary flex-shrink-0" />
+            <div className="min-w-0 flex-1">
+              <h2 className="text-sm font-semibold truncate">AI Assistant</h2>
+              {srTitle && (
+                <p className="text-xs text-muted-foreground truncate">{srTitle}</p>
+              )}
+            </div>
           </div>
-          <div className="flex gap-1">
+          <div className="flex gap-1 flex-shrink-0">
             <Button
               variant="ghost"
               size="icon"
@@ -386,9 +285,22 @@ export function ChatInterface({ srNumber, srTitle }: ChatInterfaceProps) {
             <Button
               variant="ghost"
               size="icon"
+              onClick={() => {
+                localStorage.removeItem(`sr_chat_${srNumber}`);
+                clearSession(srNumber);
+              }}
+              disabled={session.messages.length === 0}
+              className="h-8 w-8"
+              title="Clear chat history"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+            </Button>
+            <Button
+              variant="ghost"
+              size="icon"
               onClick={() => window.location.reload()}
               className="h-8 w-8"
-              title="Refresh"
+              title="Refresh page"
             >
               <RotateCcw className="h-3.5 w-3.5" />
             </Button>
@@ -396,9 +308,8 @@ export function ChatInterface({ srNumber, srTitle }: ChatInterfaceProps) {
         </div>
       </div>
 
-
-      {/* Messages - SAME AS BEFORE */}
-      <div className="flex-1 overflow-y-auto overflow-x-hidden p-4 space-y-4 chat-messages-container">
+      {/* Messages */}
+      <div className="flex-1 overflow-y-auto overflow-x-hidden p-4 space-y-4">
         {session.messages.length === 0 && !session.isLoading && !isThinking && (
           <div className="flex flex-col items-center justify-center h-full text-center px-6">
             <div className="w-12 h-12 rounded-2xl bg-primary/10 flex items-center justify-center mb-4">
@@ -406,7 +317,7 @@ export function ChatInterface({ srNumber, srTitle }: ChatInterfaceProps) {
             </div>
             <h3 className="text-sm font-medium mb-2">Ask me anything</h3>
             <p className="text-xs text-muted-foreground mb-6">
-              I can help you understand this service request, suggest solutions, and search Slack for similar issues.
+              I can help you understand this service request, suggest solutions, and search for similar issues.
             </p>
 
             <div className="w-full max-w-sm space-y-2">
@@ -436,7 +347,7 @@ export function ChatInterface({ srNumber, srTitle }: ChatInterfaceProps) {
 
         {isThinking && currentThought && (
           <div className="flex justify-start">
-            <div className="bg-gradient-to-br from-muted/40 to-muted/60 backdrop-blur-sm border border-border/50 rounded-2xl px-4 py-3.5 max-w-[calc(100%-2rem)] shadow-sm thought-container shimmer">
+            <div className="bg-gradient-to-br from-muted/40 to-muted/60 backdrop-blur-sm border border-border/50 rounded-2xl px-4 py-3.5 max-w-[85%] shadow-sm thought-container shimmer">
               <div className="flex items-center gap-2.5 mb-2.5">
                 <div className="relative">
                   <Brain className="h-4 w-4 text-primary" />
@@ -472,20 +383,18 @@ export function ChatInterface({ srNumber, srTitle }: ChatInterfaceProps) {
         <div ref={messagesEndRef} />
       </div>
 
-
-      {/* ✅ UPDATED: Input Area with Groq Toggle */}
-      <div className="flex-shrink-0 border-t border-border bg-card">
-        {/* ✅ UPDATED: Controls Row with Groq Toggle */}
-        <div className="px-4 py-2.5 border-b bg-muted/20 flex items-center justify-between gap-4 flex-wrap">
-          {/* Search Mode */}
-          <div className="flex items-center gap-2">
-            <span className="text-xs text-muted-foreground">Mode:</span>
+      {/* ✅ CLEANED UP: Compact Input Area */}
+      <div className="flex-shrink-0 border-t border-border">
+        {/* ✅ SIMPLIFIED: Single row controls */}
+        <div className="px-4 py-2 bg-muted/30 flex items-center justify-between gap-3 text-xs">
+          <div className="flex items-center gap-3">
+            {/* Mode Toggle */}
             <div className="flex gap-1">
               <Button
                 variant={searchMode === 'quick' ? 'default' : 'ghost'}
                 size="sm"
                 onClick={() => setSearchMode('quick')}
-                className="h-7 text-xs px-2"
+                className="h-7 text-xs px-3"
               >
                 Quick
               </Button>
@@ -493,18 +402,15 @@ export function ChatInterface({ srNumber, srTitle }: ChatInterfaceProps) {
                 variant={searchMode === 'deep' ? 'default' : 'ghost'}
                 size="sm"
                 onClick={() => setSearchMode('deep')}
-                className="h-7 text-xs px-2"
+                className="h-7 text-xs px-3"
               >
                 <Brain className="h-3 w-3 mr-1" />
                 Deep
               </Button>
             </div>
-          </div>
 
-          {/* ✅ NEW: Groq Toggle */}
-          <div className="flex items-center gap-2.5 px-3 py-1 rounded-md bg-muted/50 border border-border/50">
-            <span className="text-xs text-muted-foreground">Model:</span>
-            <div className="flex items-center gap-2">
+            {/* Model Toggle */}
+            <div className="flex items-center gap-2 px-2.5 py-1 rounded-md bg-background border">
               <span className={`text-xs font-medium transition-colors ${!useGroq ? 'text-foreground' : 'text-muted-foreground'}`}>
                 Ollama
               </span>
@@ -524,7 +430,7 @@ export function ChatInterface({ srNumber, srTitle }: ChatInterfaceProps) {
           <div className="flex items-center gap-2">
             <Package className="h-3.5 w-3.5 text-muted-foreground" />
             <Select value={selectedProduct} onValueChange={setSelectedProduct}>
-              <SelectTrigger className="h-7 w-[160px] text-xs border-0 bg-transparent focus:ring-1">
+              <SelectTrigger className="h-7 w-[140px] text-xs border-0 bg-background focus:ring-1">
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
@@ -539,20 +445,18 @@ export function ChatInterface({ srNumber, srTitle }: ChatInterfaceProps) {
           </div>
         </div>
 
-        {/* Input - SAME AS BEFORE */}
+        {/* Input */}
         <div className="p-4">
           <div className="flex gap-2">
-            <div className="flex-1 relative">
-              <Textarea
-                ref={textareaRef}
-                value={input}
-                onChange={(e) => setInput(e.target.value)}
-                onKeyDown={handleKeyDown}
-                placeholder="Type your message..."
-                className="min-h-[60px] max-h-[200px] resize-none pr-20 text-sm"
-                disabled={session.isLoading}
-              />
-            </div>
+            <Textarea
+              ref={textareaRef}
+              value={input}
+              onChange={(e) => setInput(e.target.value)}
+              onKeyDown={handleKeyDown}
+              placeholder="Type your message..."
+              className="min-h-[60px] max-h-[200px] resize-none text-sm"
+              disabled={session.isLoading}
+            />
             <Button
               onClick={() => handleSend()}
               disabled={!input.trim() || session.isLoading}
@@ -562,45 +466,37 @@ export function ChatInterface({ srNumber, srTitle }: ChatInterfaceProps) {
               <Send className="h-4 w-4" />
             </Button>
           </div>
-          <div className="flex items-center gap-2 mt-2">
-            <span className="text-xs text-muted-foreground">
-              {session.messages.length} message{session.messages.length !== 1 ? 's' : ''}
-            </span>
-            {session.messages.length > 0 && (
-              <>
-                <span className="text-xs text-muted-foreground">•</span>
-                <button
-                  onClick={() => {
-                    if (window.confirm('Clear chat history for this SR?')) {
-                      window.location.reload();
-                    }
-                  }}
-                  className="text-xs text-muted-foreground hover:text-destructive transition-colors flex items-center gap-1"
-                >
-                  <Trash2 className="h-3 w-3" />
-                  Clear
-                </button>
-              </>
-            )}
-          </div>
+          
+          {/* ✅ CLEANED UP: Minimal footer */}
+          {session.messages.length > 0 && (
+            <div className="flex items-center gap-2 mt-2 text-xs text-muted-foreground">
+              <span>{session.messages.length} messages</span>
+              <span>•</span>
+              <button
+                onClick={() => {
+                  localStorage.removeItem(`sr_chat_${srNumber}`);
+                  clearSession(srNumber);
+                }}
+                className="hover:text-destructive transition-colors flex items-center gap-1"
+              >
+                <Trash2 className="h-3 w-3" />
+                Clear
+              </button>
+            </div>
+          )}
         </div>
       </div>
     </div>
   );
 }
 
-// MessageBubble and DynamicComponent remain EXACTLY the same as your original code
-// (Keep all the code below unchanged)
-
-
-// MessageBubble and DynamicComponent remain exactly the same
+// MessageBubble and DynamicComponent remain the same
 interface MessageBubbleProps {
   message: ChatMessage;
   onCopy: (text: string, id: string) => void;
   copiedId: string | null;
 }
 
-// ✅ UPDATE MessageBubble with overflow fixes
 function MessageBubble({ message, onCopy, copiedId }: MessageBubbleProps) {
   const isUser = message.role === 'user';
   const isCopied = copiedId === message.id;
@@ -614,16 +510,18 @@ function MessageBubble({ message, onCopy, copiedId }: MessageBubbleProps) {
     <div className={`flex ${isUser ? 'justify-end' : 'justify-start'} group`}>
       <div className={`max-w-[85%] min-w-0 ${isUser ? 'order-2' : 'order-1'}`}>
         <div
-          className={`rounded-2xl px-4 py-3 break-words ${isUser
-            ? 'bg-primary text-primary-foreground'
-            : 'bg-muted border border-border'
-            }`}
+          className={`rounded-2xl px-4 py-3 break-words ${
+            isUser
+              ? 'bg-primary text-primary-foreground'
+              : 'bg-muted border border-border'
+          }`}
         >
           {isUser ? (
             <p className="text-sm whitespace-pre-wrap break-words">{message.content}</p>
           ) : (
             <div className="prose prose-sm dark:prose-invert max-w-none break-words">
               <ReactMarkdown
+                remarkPlugins={[remarkGfm]}
                 components={{
                   code({ className, children, ...props }: React.ComponentPropsWithoutRef<'code'>) {
                     const match = /language-(\w+)/.exec(className || '');
@@ -645,42 +543,28 @@ function MessageBubble({ message, onCopy, copiedId }: MessageBubbleProps) {
                       </div>
                     );
                   },
-                  p: ({ children, ...props }: React.ComponentPropsWithoutRef<'p'>) => (
-                    <p className="text-sm mb-2 last:mb-0 break-words" {...props}>
-                      {children}
-                    </p>
+                  p: ({ children, ...props }) => (
+                    <p className="text-sm mb-2 last:mb-0 break-words" {...props}>{children}</p>
                   ),
-                  ul: ({ children, ...props }: React.ComponentPropsWithoutRef<'ul'>) => (
-                    <ul className="text-sm space-y-1 ml-4 break-words" {...props}>
-                      {children}
-                    </ul>
+                  ul: ({ children, ...props }) => (
+                    <ul className="text-sm space-y-1 ml-4 break-words" {...props}>{children}</ul>
                   ),
-                  ol: ({ children, ...props }: React.ComponentPropsWithoutRef<'ol'>) => (
-                    <ol className="text-sm space-y-1 ml-4 break-words" {...props}>
-                      {children}
-                    </ol>
+                  ol: ({ children, ...props }) => (
+                    <ol className="text-sm space-y-1 ml-4 break-words" {...props}>{children}</ol>
                   ),
-                  li: ({ children, ...props }: React.ComponentPropsWithoutRef<'li'>) => (
-                    <li className="text-sm break-words" {...props}>
-                      {children}
-                    </li>
+                  li: ({ children, ...props }) => (
+                    <li className="text-sm break-words" {...props}>{children}</li>
                   ),
-                  h1: ({ children, ...props }: React.ComponentPropsWithoutRef<'h1'>) => (
-                    <h1 className="text-base font-semibold mb-2 break-words" {...props}>
-                      {children}
-                    </h1>
+                  h1: ({ children, ...props }) => (
+                    <h1 className="text-base font-semibold mb-2 break-words" {...props}>{children}</h1>
                   ),
-                  h2: ({ children, ...props }: React.ComponentPropsWithoutRef<'h2'>) => (
-                    <h2 className="text-sm font-semibold mb-2 break-words" {...props}>
-                      {children}
-                    </h2>
+                  h2: ({ children, ...props }) => (
+                    <h2 className="text-sm font-semibold mb-2 break-words" {...props}>{children}</h2>
                   ),
-                  h3: ({ children, ...props }: React.ComponentPropsWithoutRef<'h3'>) => (
-                    <h3 className="text-sm font-medium mb-1 break-words" {...props}>
-                      {children}
-                    </h3>
+                  h3: ({ children, ...props }) => (
+                    <h3 className="text-sm font-medium mb-1 break-words" {...props}>{children}</h3>
                   ),
-                  a: ({ children, href, ...props }: React.ComponentPropsWithoutRef<'a'>) => (
+                  a: ({ children, href, ...props }) => (
                     <a
                       href={href}
                       target="_blank"
@@ -691,10 +575,28 @@ function MessageBubble({ message, onCopy, copiedId }: MessageBubbleProps) {
                       {children}
                     </a>
                   ),
-                  pre: ({ children, ...props }: React.ComponentPropsWithoutRef<'pre'>) => (
-                    <pre className="overflow-x-auto max-w-full" {...props}>
+                  pre: ({ children, ...props }) => (
+                    <pre className="overflow-x-auto max-w-full" {...props}>{children}</pre>
+                  ),
+                  blockquote: ({ children }) => (
+                    <blockquote className="border-l-4 border-blue-400 pl-3 my-2 text-muted-foreground italic bg-blue-50 dark:bg-blue-950/30 py-1 pr-2 rounded-r">
                       {children}
-                    </pre>
+                    </blockquote>
+                  ),
+                  table: ({ children }) => (
+                    <div className="overflow-x-auto my-3">
+                      <table className="min-w-full border-collapse border border-border text-sm">
+                        {children}
+                      </table>
+                    </div>
+                  ),
+                  th: ({ children }) => (
+                    <th className="border border-border bg-muted px-3 py-2 text-left font-semibold text-xs">
+                      {children}
+                    </th>
+                  ),
+                  td: ({ children }) => (
+                    <td className="border border-border px-3 py-2 text-xs">{children}</td>
                   ),
                 }}
               >
@@ -728,7 +630,6 @@ function MessageBubble({ message, onCopy, copiedId }: MessageBubbleProps) {
   );
 }
 
-// ✅ UPDATE DynamicComponent with overflow fixes
 function DynamicComponent({ message }: { message: ComponentMessage }) {
   const { componentType, componentData, componentTitle } = message;
 
@@ -744,7 +645,6 @@ function DynamicComponent({ message }: { message: ComponentMessage }) {
               </h3>
             )}
 
-            {/* Table Component with horizontal scroll */}
             {componentType === 'table' && Array.isArray(componentData) && componentData.length > 0 && (
               <div className="overflow-x-auto -mx-4 px-4">
                 <table className="w-full text-xs border-collapse min-w-full">
