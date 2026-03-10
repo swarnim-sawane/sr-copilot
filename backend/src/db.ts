@@ -103,9 +103,105 @@ export function initializeDatabase() {
   );
 
   CREATE INDEX IF NOT EXISTS idx_sr_files_sr_number ON sr_files(sr_number);
+
+  CREATE TABLE IF NOT EXISTS templates (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    category TEXT NOT NULL,
+    trigger TEXT NOT NULL,
+    structure TEXT NOT NULL,
+    fill_prompt TEXT NOT NULL,
+    product_filter TEXT DEFAULT NULL,
+    is_active INTEGER DEFAULT 1,
+    sort_order INTEGER DEFAULT 0,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+  );
+
+  CREATE TABLE IF NOT EXISTS generated_templates (
+    id TEXT PRIMARY KEY,
+    sr_number TEXT NOT NULL,
+    template_id TEXT NOT NULL,
+    content TEXT NOT NULL,
+    triggered_by TEXT NOT NULL,
+    file_name TEXT DEFAULT NULL,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_generated_sr
+    ON generated_templates(sr_number, created_at DESC);
+
+  CREATE TABLE IF NOT EXISTS bug_cache (
+    bug_id INTEGER PRIMARY KEY,
+    data TEXT NOT NULL,
+    sr_number TEXT,
+    fetched_at INTEGER NOT NULL
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_bug_cache_sr ON bug_cache(sr_number);
   `);
 
   console.log('✅ Database initialized');
+}
+
+export function getAllTemplates(productFilter?: string): any[] {
+  return db.prepare(`
+    SELECT * FROM templates
+    WHERE is_active = 1 AND (product_filter IS NULL OR product_filter = ?)
+    ORDER BY category, sort_order
+  `).all(productFilter || null);
+}
+
+export function getTemplateById(id: string): any | undefined {
+  return db.prepare(`SELECT * FROM templates WHERE id = ?`).get(id) as any | undefined;
+}
+
+export function saveGeneratedTemplate(data: {
+  id: string; srNumber: string; templateId: string;
+  content: string; triggeredBy: string; fileName?: string;
+}): void {
+  db.prepare(`
+    INSERT INTO generated_templates (id, sr_number, template_id, content, triggered_by, file_name)
+    VALUES (?, ?, ?, ?, ?, ?)
+  `).run(data.id, data.srNumber, data.templateId, data.content, data.triggeredBy, data.fileName || null);
+}
+
+export function upsertTemplate(t: {
+  id: string; name: string; category: string; trigger: string;
+  sort_order: number; structure: string; fill_prompt: string;
+  product_filter?: string;
+}): void {
+  db.prepare(`
+    INSERT INTO templates (id, name, category, trigger, structure, fill_prompt, sort_order, product_filter)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET
+      name       = excluded.name,
+      structure  = excluded.structure,
+      fill_prompt = excluded.fill_prompt,
+      sort_order = excluded.sort_order
+  `).run(t.id, t.name, t.category, t.trigger, t.structure, t.fill_prompt, t.sort_order, t.product_filter || null);
+  console.log(`[Templates] Upserted: ${t.id}`);
+}
+
+export function getGeneratedTemplatesForSR(srNumber: string): any[] {
+  return db.prepare(`
+    SELECT gt.*, t.name as template_name, t.category
+    FROM generated_templates gt
+    JOIN templates t ON gt.template_id = t.id
+    WHERE gt.sr_number = ?
+    ORDER BY gt.created_at DESC
+  `).all(srNumber);
+}
+
+export function deleteGeneratedTemplate(id: string): boolean {
+  const result = db.prepare(`DELETE FROM generated_templates WHERE id = ?`).run(id);
+  return result.changes > 0;
+}
+
+export function updateGeneratedTemplate(id: string, content: string): boolean {
+  const result = db.prepare(
+    `UPDATE generated_templates SET content = ? WHERE id = ?`
+  ).run(content, id);
+  return result.changes > 0;
 }
 
 // Helper functions
@@ -235,7 +331,11 @@ export function insertChatMessage(srId: number, role: string, content: string) {
 }
 
 export function getSRChats(srId: number) {
-  return db.prepare('SELECT * FROM sr_chats WHERE sr_id = ? ORDER BY timestamp').all(srId);
+  return db.prepare('SELECT * FROM sr_chats WHERE sr_id = ? ORDER BY id ASC').all(srId);
+}
+
+export function deleteSRChats(srId: number) {
+  db.prepare('DELETE FROM sr_chats WHERE sr_id = ?').run(srId);
 }
 
 export function saveAnalysis(srId: number, summary: string, kbQuery: string) {
@@ -366,4 +466,21 @@ export function getFileById(fileId: number): any {
   }
 }
 
+// ── Bug cache helpers (synchronous, 30-min TTL) ───────────────────────────────
+export function getBugFromCache(bugId: number): any | null {
+  const row = db.prepare(`SELECT data, fetched_at FROM bug_cache WHERE bug_id = ?`).get(bugId) as any;
+  if (!row) return null;
+  if (Date.now() - row.fetched_at > 30 * 60 * 1000) return null;
+  return JSON.parse(row.data);
+}
 
+export function cacheBug(bugId: number, data: any, srNumber?: string): void {
+  db.prepare(`
+    INSERT INTO bug_cache (bug_id, data, sr_number, fetched_at)
+    VALUES (?, ?, ?, ?)
+    ON CONFLICT(bug_id) DO UPDATE SET
+      data       = excluded.data,
+      sr_number  = excluded.sr_number,
+      fetched_at = excluded.fetched_at
+  `).run(bugId, JSON.stringify(data), srNumber || null, Date.now());
+}

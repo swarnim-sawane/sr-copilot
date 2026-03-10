@@ -1,11 +1,11 @@
 import { useState, useRef, useEffect } from 'react';
-import { Send, Loader2, Copy, Check, Sparkles, Trash2, Download, RotateCcw, Brain, Package, Zap } from 'lucide-react';
+import { Send, Loader2, Copy, Check, Sparkles, Trash2, Download, RotateCcw, Brain, Package, Zap, ClipboardList, Square } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Textarea } from '@/components/ui/textarea';
 import { Card } from '@/components/ui/card';
 import { useChat } from '@/contexts/ChatContext';
-import { sendSRChatStreaming } from '@/api/api';
-import type { ChatMessage } from '@/types/sr.types';
+import { sendSRChatStreaming, getSRBugs, loadChatHistory, clearChatHistory } from '@/api/api';
+import type { ChatMessage, SystemEventMessage, GeneratedTemplate } from '@/types/sr.types';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { Prism as SyntaxHighlighter } from 'react-syntax-highlighter';
@@ -14,10 +14,31 @@ import { formatDistanceToNow } from 'date-fns';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Badge } from '@/components/ui/badge';
 import { Switch } from '@/components/ui/switch';
+import { useTemplates } from '@/hooks/useTemplates';
+import { SystemEventCard, TemplateGeneratedCard, BugStatusCard } from '@/components/chat/SystemEventCard';
+import { DraftCard } from './DraftCard';
+import { GeneratedTemplatesPanel } from '@/components/chat/GeneratedTemplatesPanel';
+import { CapabilityBar } from '@/components/chat/CapabilityBar';
+import { ErrorBoundary } from '@/components/ErrorBoundary';
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from '@/components/ui/alert-dialog';
 
 interface ChatInterfaceProps {
   srNumber: string;
   srTitle?: string;
+  srProduct?: string;
+  srSeverity?: string;
+  messageCount?: number;
+  /** Called by parent when a file is uploaded — triggers file-uploaded system event in chat */
+  fileUploadEvent?: { fileName: string; fileType: string; id: string } | null;
 }
 
 interface ComponentMessage extends ChatMessage {
@@ -35,7 +56,7 @@ const SUGGESTED_PROMPTS = [
   'Suggest a resolution',
 ];
 
-export function ChatInterface({ srNumber, srTitle }: ChatInterfaceProps) {
+export function ChatInterface({ srNumber, srTitle, srProduct, srSeverity, messageCount, fileUploadEvent }: ChatInterfaceProps) {
   const { getSession, addMessage, setLoading, updateMessage, clearSession } = useChat();
   const session = getSession(srNumber);
   const [input, setInput] = useState('');
@@ -45,45 +66,139 @@ export function ChatInterface({ srNumber, srTitle }: ChatInterfaceProps) {
   const [isThinking, setIsThinking] = useState(false);
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const abortControllerRef = useRef<AbortController | null>(null);
   const [searchMode, setSearchMode] = useState<'quick' | 'deep'>('quick');
   const [streamingMessageId, setStreamingMessageId] = useState<string | null>(null);
   const [selectedProduct, setSelectedProduct] = useState<string>('auto');
-  const [useGroq, setUseGroq] = useState(false);
+  const [useGroq, setUseGroq] = useState(true);
+  const [fileEvents, setFileEvents] = useState<SystemEventMessage[]>(() => {
+    try {
+      const saved = localStorage.getItem(`sr_file_events_${srNumber}`);
+      return saved ? JSON.parse(saved) : [];
+    } catch { return []; }
+  });
+  const [templatesPanelOpen, setTemplatesPanelOpen] = useState(false);
+  const [bugCards, setBugCards] = useState<any[]>([]);
+  const [proactiveSignals, setProactiveSignals] = useState<{ icon: string; text: string }[]>([]);
+  const [clearDialogOpen, setClearDialogOpen] = useState(false);
+
+  const { templates, availableTemplates, loadingTemplateId, fillTemplate } = useTemplates(srNumber);
 
   useEffect(() => {
     scrollToBottom();
   }, [session.messages, currentThought]);
 
-  // Restore from localStorage on mount (once per srNumber)
+  // Restore from localStorage on mount; fall back to DB if localStorage is empty
   useEffect(() => {
-    if (session.messages.length === 0) {
-      try {
-        const saved = localStorage.getItem(`sr_chat_${srNumber}`);
-        if (saved) {
-          const msgs: ChatMessage[] = JSON.parse(saved);
+    if (session.messages.length > 0) return;
+
+    try {
+      const saved = localStorage.getItem(`sr_chat_${srNumber}`);
+      if (saved) {
+        const msgs: ChatMessage[] = JSON.parse(saved).filter((m: any) => m.type !== 'component');
+        if (msgs.length > 0) {
           msgs.forEach(m => addMessage(srNumber, m));
+          return; // localStorage had content — skip DB
         }
-      } catch {}
+      }
+    } catch {}
+
+    // localStorage empty — fall back to DB
+    loadChatHistory(srNumber).then(history => {
+      if (history.length > 0) {
+        history.forEach(msg => addMessage(srNumber, msg));
+        console.log(`[Chat] Loaded ${history.length} messages from DB for ${srNumber}`);
+      }
+    });
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [srNumber]);
+
+  // Persist to localStorage whenever messages change (exclude ephemeral component messages)
+  useEffect(() => {
+    if (session.messages.length > 1) {
+      const persistable = session.messages.filter((m: any) => m.type !== 'component');
+      localStorage.setItem(`sr_chat_${srNumber}`, JSON.stringify(persistable.slice(-50)));
+    }
+  }, [session.messages, srNumber]);
+
+  // Persist file events to localStorage whenever they change
+  useEffect(() => {
+    localStorage.setItem(`sr_file_events_${srNumber}`, JSON.stringify(fileEvents));
+  }, [fileEvents, srNumber]);
+
+  // Reset file events when SR changes (reload from localStorage via state initializer)
+  useEffect(() => {
+    try {
+      const saved = localStorage.getItem(`sr_file_events_${srNumber}`);
+      setFileEvents(saved ? JSON.parse(saved) : []);
+    } catch {
+      setFileEvents([]);
     }
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [srNumber]);
 
-  // Persist to localStorage whenever messages change
+  // Auto-fetch bugs mentioned in the SR and display as cards
   useEffect(() => {
-    if (session.messages.length > 1) {
-      localStorage.setItem(`sr_chat_${srNumber}`, JSON.stringify(session.messages.slice(-50)));
-    }
-  }, [session.messages, srNumber]);
+    setBugCards([]);
+    getSRBugs(srNumber)
+      .then(data => {
+        if (data.bugs?.length) setBugCards(data.bugs);
+      })
+      .catch(() => {}); // BugDB may not be configured — silently skip
+  }, [srNumber]);
+
+  // Fetch proactive signals (cache-only — no LLM call, silent if cold)
+  useEffect(() => {
+    setProactiveSignals([]);
+    fetch(`http://localhost:3000/sr/${encodeURIComponent(srNumber)}/proactive-signals`)
+      .then(r => r.json())
+      .then(d => { if (d.signals?.length) setProactiveSignals(d.signals); })
+      .catch(() => {});
+  }, [srNumber]);
+
+  // Add file-uploaded event when parent signals a new file upload
+  useEffect(() => {
+    if (!fileUploadEvent) return;
+    const eventId = `file-${fileUploadEvent.id}`;
+    setFileEvents((prev: SystemEventMessage[]) => {
+      if (prev.find(e => e.id === eventId)) return prev; // dedup
+      return [...prev, {
+        id: eventId,
+        role: 'system-event',
+        timestamp: new Date().toISOString(),
+        type: 'file-uploaded',
+        metadata: { fileName: fileUploadEvent.fileName, fileType: fileUploadEvent.fileType },
+      }];
+    });
+  }, [fileUploadEvent]);
 
   const scrollToBottom = () => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   };
 
-  const handleSend = async (text?: string) => {
+  const handleStop = () => {
+    abortControllerRef.current?.abort();
+    abortControllerRef.current = null;
+    setThoughts([]);
+    setCurrentThought('');
+    setIsThinking(false);
+    setStreamingMessageId(null);
+    setLoading(srNumber, false);
+  };
+
+  const handleClearConfirm = async () => {
+    await clearChatHistory(srNumber);
+    localStorage.removeItem(`sr_chat_${srNumber}`);
+    clearSession(srNumber);
+    setClearDialogOpen(false);
+  };
+
+  const handleSend = async (text?: string, forceMode?: 'quick' | 'deep') => {
     const messageText = text || input.trim();
     if (!messageText) return;
 
-    console.log('[Chat] Sending message with mode:', searchMode, 'model:', useGroq ? 'Groq' : 'Ollama', 'product:', selectedProduct);
+    const effectiveMode = forceMode ?? searchMode;
+    console.log('[Chat] Sending message with mode:', effectiveMode, 'model:', useGroq ? 'Groq' : 'Ollama', 'product:', selectedProduct);
 
     setInput('');
     setThoughts([]);
@@ -100,6 +215,9 @@ export function ChatInterface({ srNumber, srTitle }: ChatInterfaceProps) {
     addMessage(srNumber, userMsg);
     setLoading(srNumber, true);
 
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+
     const aiMsgId = (Date.now() + 1).toString();
     setStreamingMessageId(aiMsgId);
 
@@ -112,11 +230,12 @@ export function ChatInterface({ srNumber, srTitle }: ChatInterfaceProps) {
         srNumber,
         messageText,
         allMessages,
-        searchMode,
+        effectiveMode,
         selectedProduct,
         useGroq,
         (chunk: string) => {
           if (!hasStartedStreaming) {
+            accumulatedContent = chunk; // seed so subsequent chunks append correctly
             const aiMsg: ChatMessage = {
               id: aiMsgId,
               role: 'assistant',
@@ -157,6 +276,7 @@ export function ChatInterface({ srNumber, srTitle }: ChatInterfaceProps) {
           addMessage(srNumber, compMsg as any);
         },
         () => {
+          abortControllerRef.current = null;
           setThoughts([]);
           setCurrentThought('');
           setIsThinking(false);
@@ -164,6 +284,7 @@ export function ChatInterface({ srNumber, srTitle }: ChatInterfaceProps) {
           setLoading(srNumber, false);
         },
         (error: string) => {
+          abortControllerRef.current = null;
           if (!hasStartedStreaming) {
             const aiMsg: ChatMessage = {
               id: aiMsgId,
@@ -180,7 +301,8 @@ export function ChatInterface({ srNumber, srTitle }: ChatInterfaceProps) {
           setIsThinking(false);
           setStreamingMessageId(null);
           setLoading(srNumber, false);
-        }
+        },
+        controller.signal
       );
 
     } catch (e: any) {
@@ -224,6 +346,13 @@ export function ChatInterface({ srNumber, srTitle }: ChatInterfaceProps) {
       e.preventDefault();
       handleSend();
     }
+  };
+
+  const handleFillTemplate = async (
+    templateId: string,
+    fileContext?: { name: string; type?: string }
+  ): Promise<GeneratedTemplate | null> => {
+    return await fillTemplate(templateId, { useGroq, fileContext });
   };
 
   return (
@@ -275,6 +404,20 @@ export function ChatInterface({ srNumber, srTitle }: ChatInterfaceProps) {
             <Button
               variant="ghost"
               size="icon"
+              onClick={() => setTemplatesPanelOpen(true)}
+              className="h-8 w-8 relative"
+              title="Templates"
+            >
+              <ClipboardList className="h-3.5 w-3.5" />
+              {templates.length > 0 && (
+                <Badge className="absolute -top-1 -right-1 h-4 min-w-4 px-1 text-[10px] leading-none flex items-center justify-center">
+                  {templates.length}
+                </Badge>
+              )}
+            </Button>
+            <Button
+              variant="ghost"
+              size="icon"
               onClick={handleExport}
               disabled={session.messages.length === 0}
               className="h-8 w-8"
@@ -285,10 +428,7 @@ export function ChatInterface({ srNumber, srTitle }: ChatInterfaceProps) {
             <Button
               variant="ghost"
               size="icon"
-              onClick={() => {
-                localStorage.removeItem(`sr_chat_${srNumber}`);
-                clearSession(srNumber);
-              }}
+              onClick={() => setClearDialogOpen(true)}
               disabled={session.messages.length === 0}
               className="h-8 w-8"
               title="Clear chat history"
@@ -307,6 +447,26 @@ export function ChatInterface({ srNumber, srTitle }: ChatInterfaceProps) {
           </div>
         </div>
       </div>
+
+      {/* Capability status bar — only shown when something is offline */}
+      <ErrorBoundary fallback={null}>
+        <CapabilityBar />
+      </ErrorBoundary>
+
+      {/* Proactive signals strip — only shown when cache is warm and signals exist */}
+      {proactiveSignals.length > 0 && (
+        <div className="flex-shrink-0 px-4 py-1.5 border-b border-border/50 bg-muted/20">
+          <div className="flex items-center gap-3 text-xs text-muted-foreground overflow-x-auto scrollbar-none">
+            {proactiveSignals.map((signal, i) => (
+              <span key={i} className="flex items-center gap-1 whitespace-nowrap">
+                {i > 0 && <span className="text-border">·</span>}
+                <span>{signal.icon}</span>
+                <span>{signal.text}</span>
+              </span>
+            ))}
+          </div>
+        </div>
+      )}
 
       {/* Messages */}
       <div className="flex-1 overflow-y-auto overflow-x-hidden p-4 space-y-4">
@@ -336,14 +496,39 @@ export function ChatInterface({ srNumber, srTitle }: ChatInterfaceProps) {
           </div>
         )}
 
-        {session.messages.map((message) => (
-          <MessageBubble
-            key={message.id}
-            message={message}
-            onCopy={handleCopy}
-            copiedId={copiedId}
-          />
+        {/* SR loaded divider — always shown, not persisted */}
+        <SystemEventCard
+          message={{
+            id: `sr-loaded-${srNumber}`,
+            role: 'system-event',
+            timestamp: new Date().toISOString(),
+            type: 'sr-loaded',
+            metadata: { srNumber, product: srProduct, severity: srSeverity, messageCount },
+          }}
+        />
+
+        {/* Bug cards — auto-fetched from BugDB on SR load */}
+        {bugCards.map(bug => (
+          <BugStatusCard key={bug.bug_id} bug={bug} />
         ))}
+
+        {/* All items merged and sorted by timestamp for correct chronological order */}
+        {[
+          ...session.messages.map(m => ({ key: m.id, ts: new Date(m.timestamp).getTime(), type: 'message' as const, data: m })),
+          ...fileEvents.map(e => ({ key: e.id, ts: new Date(e.timestamp).getTime(), type: 'file-event' as const, data: e })),
+          ...templates.map(t => ({ key: t.id, ts: new Date(t.generatedAt).getTime(), type: 'template' as const, data: t })),
+        ]
+          .sort((a, b) => a.ts - b.ts)
+          .map(item => {
+            if (item.type === 'message') return (
+              <MessageBubble key={item.key} message={item.data} onCopy={handleCopy} copiedId={copiedId} srNumber={srNumber} useGroq={useGroq} />
+            );
+            if (item.type === 'file-event') return (
+              <SystemEventCard key={item.key} message={item.data as SystemEventMessage} onFillTemplate={handleFillTemplate} loadingTemplateId={loadingTemplateId} />
+            );
+            return <TemplateGeneratedCard key={item.key} template={item.data} />;
+          })
+        }
 
         {isThinking && currentThought && (
           <div className="flex justify-start">
@@ -424,6 +609,19 @@ export function ChatInterface({ srNumber, srTitle }: ChatInterfaceProps) {
                 Groq
               </span>
             </div>
+
+            {/* Draft Response shortcut — always uses deep mode */}
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => handleSend('draft a response', 'deep')}
+              disabled={session.isLoading}
+              className="h-7 text-xs px-3 gap-1.5
+                         border-amber-300 dark:border-amber-700
+                         text-amber-700 dark:text-amber-300
+                         hover:bg-amber-50 dark:hover:bg-amber-900/30">
+              ✍️ Draft
+            </Button>
           </div>
 
           {/* Product Selector */}
@@ -457,14 +655,27 @@ export function ChatInterface({ srNumber, srTitle }: ChatInterfaceProps) {
               className="min-h-[60px] max-h-[200px] resize-none text-sm"
               disabled={session.isLoading}
             />
-            <Button
-              onClick={() => handleSend()}
-              disabled={!input.trim() || session.isLoading}
-              className="h-[60px] w-[60px] shrink-0"
-              size="icon"
-            >
-              <Send className="h-4 w-4" />
-            </Button>
+            {session.isLoading ? (
+              <Button
+                onClick={handleStop}
+                variant="ghost"
+                className="h-[60px] w-[60px] shrink-0 text-destructive hover:text-destructive"
+                size="icon"
+                title="Stop response"
+                tabIndex={-1}
+              >
+                <Square className="h-4 w-4 fill-current" />
+              </Button>
+            ) : (
+              <Button
+                onClick={() => handleSend()}
+                disabled={!input.trim()}
+                className="h-[60px] w-[60px] shrink-0"
+                size="icon"
+              >
+                <Send className="h-4 w-4" />
+              </Button>
+            )}
           </div>
           
           {/* ✅ CLEANED UP: Minimal footer */}
@@ -486,6 +697,41 @@ export function ChatInterface({ srNumber, srTitle }: ChatInterfaceProps) {
           )}
         </div>
       </div>
+
+      <ErrorBoundary>
+        <GeneratedTemplatesPanel
+          srNumber={srNumber}
+          useGroq={useGroq}
+          isOpen={templatesPanelOpen}
+          onClose={() => setTemplatesPanelOpen(false)}
+          templates={templates}
+          availableTemplates={availableTemplates}
+          loadingTemplateId={loadingTemplateId}
+          onFillTemplate={handleFillTemplate}
+        />
+      </ErrorBoundary>
+
+      <AlertDialog open={clearDialogOpen} onOpenChange={setClearDialogOpen}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Clear Chat History</AlertDialogTitle>
+            <AlertDialogDescription>
+              This will permanently delete all chat messages for this SR from both
+              this session and the database. This cannot be undone.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Cancel</AlertDialogCancel>
+            <AlertDialogAction
+              onClick={handleClearConfirm}
+              className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
+            >
+              <Trash2 className="w-4 h-4 mr-2" />
+              Clear History
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
     </div>
   );
 }
@@ -495,15 +741,47 @@ interface MessageBubbleProps {
   message: ChatMessage;
   onCopy: (text: string, id: string) => void;
   copiedId: string | null;
+  srNumber: string;
+  useGroq: boolean;
 }
 
-function MessageBubble({ message, onCopy, copiedId }: MessageBubbleProps) {
+function MessageBubble({ message, onCopy, copiedId, srNumber, useGroq }: MessageBubbleProps) {
   const isUser = message.role === 'user';
   const isCopied = copiedId === message.id;
   const isComponent = (message as any).type === 'component';
 
   if (isComponent) {
     return <DynamicComponent message={message as ComponentMessage} />;
+  }
+
+  // DRAFT_CARD:: protocol — render interactive DraftCard
+  if (!isUser && message.content.startsWith('DRAFT_CARD::')) {
+    try {
+      const payload = JSON.parse(message.content.replace('DRAFT_CARD::', ''));
+      return (
+        <div className="flex justify-start my-1">
+          <DraftCard
+            srNumber={srNumber}
+            draftType={payload.type}
+            scenario={payload.scenario}
+            initialContent={payload.content}
+            useGroq={useGroq}
+          />
+        </div>
+      );
+    } catch {
+      // Still streaming (partial JSON) — show loading placeholder
+      return (
+        <div className="flex justify-start">
+          <div className="bg-amber-50 dark:bg-amber-950/30 border border-amber-200
+                          dark:border-amber-800 rounded-2xl px-4 py-3
+                          flex items-center gap-2">
+            <Loader2 className="h-4 w-4 animate-spin text-amber-600" />
+            <span className="text-xs text-amber-700 dark:text-amber-300">Drafting...</span>
+          </div>
+        </div>
+      );
+    }
   }
 
   return (

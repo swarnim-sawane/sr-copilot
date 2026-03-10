@@ -35,6 +35,7 @@ build/
 # Uploaded files (HAR, screenshots, logs)
 # ============================================
 backend/uploads/
+backend/docs/
 
 # ============================================
 # Extension built assets (generated from src)

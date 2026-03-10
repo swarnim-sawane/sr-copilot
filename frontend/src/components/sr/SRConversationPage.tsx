@@ -29,6 +29,7 @@ export function SRConversationPage() {
   const [error, setError] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState('summary');
   const [extensionHealthy, setExtensionHealthy] = useState<boolean | null>(null);
+  const [fileUploadEvent, setFileUploadEvent] = useState<{ fileName: string; fileType: string; id: string } | null>(null);
 
   useEffect(() => {
     if (!srNumber) return;
@@ -270,7 +271,7 @@ export function SRConversationPage() {
   };
 
   return (
-    <div className="h-full flex bg-background">
+    <div className="h-full flex overflow-hidden bg-background">
       {/* Add smooth transitions */}
       <style>{`
         .tab-content-enter {
@@ -545,7 +546,7 @@ export function SRConversationPage() {
           {/* Files Tab */}
           <TabsContent value="files" className="flex-1 overflow-y-auto m-0 p-0 tab-content-enter">
             <div className="max-w-5xl mx-auto p-6">
-              <FileUploadPanel srNumber={srNumber!} />
+              <FileUploadPanel srNumber={srNumber!} onUploadSuccess={setFileUploadEvent} />
             </div>
           </TabsContent>
 
@@ -632,8 +633,15 @@ export function SRConversationPage() {
       </div>
 
       {/* Chat Sidebar - Improved border */}
-      <aside className="w-[420px] border-l-2 border-border bg-card shadow-lg">
-        <ChatInterface srNumber={srNumber!} srTitle={sr.title} />
+      <aside className="w-[420px] flex-shrink-0 h-full border-l-2 border-border bg-card shadow-lg overflow-hidden">
+        <ChatInterface
+          srNumber={srNumber!}
+          srTitle={sr.title}
+          srProduct={sr.product ?? undefined}
+          srSeverity={sr.severity ?? undefined}
+          messageCount={sr.messages.length}
+          fileUploadEvent={fileUploadEvent}
+        />
       </aside>
     </div>
   );

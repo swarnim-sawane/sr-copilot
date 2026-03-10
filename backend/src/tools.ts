@@ -28,23 +28,17 @@ interface SerpApiResponse {
 async function checkSRIndexed(srNumber: string): Promise<boolean> {
     try {
         const QDRANT_URL = process.env.QDRANT_URL || 'http://localhost:6333';
-        const collectionName = `sr_${srNumber.replace(/[^a-zA-Z0-9]/g, '_')}`;
-
-        const response = await fetch(`${QDRANT_URL}/collections/${collectionName}`, {
-            method: 'GET'
+        const response = await fetch(`${QDRANT_URL}/collections/sr_chunks/points/count`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                filter: { must: [{ key: 'srnumber', match: { value: srNumber } }] }
+            })
         });
-
-        if (!response.ok) {
-            return false;
-        }
-
-        const info = await response.json() as { result?: { points_count?: number } };
-        return (info.result?.points_count ?? 0) > 0;
-
-    } catch (error) {
-        console.log(`[Vector] SR ${srNumber} not indexed:`, error);
-        return false;
-    }
+        if (!response.ok) return false;
+        const data = await response.json() as any;
+        return (data.result?.count ?? 0) > 0;
+    } catch { return false; }
 }
 
 export const TOOLS: Tool[] = [
@@ -93,14 +87,23 @@ export const TOOLS: Tool[] = [
 
                     const messages = (sr as any).messages || [];
 
-                    // Simple keyword search if query provided
+                    // Simple keyword search if query provided (skip stop words ≤3 chars)
                     let relevantMessages = messages;
                     if (query) {
-                        const keywords = query.toLowerCase().split(' ');
-                        relevantMessages = messages.filter((m: any) => {
-                            const text = (m.content_text || '').toLowerCase();
-                            return keywords.some(kw => text.includes(kw));
-                        });
+                        const keywords = query.toLowerCase()
+                            .split(/\s+/)
+                            .filter((w: string) => w.length > 3);
+                        if (keywords.length > 0) {
+                            const filtered = messages.filter((m: any) => {
+                                const text = (m.content_text || '').toLowerCase();
+                                return keywords.some((kw: string) => text.includes(kw));
+                            });
+                            relevantMessages = filtered.length > 0 ? filtered : messages;
+                        }
+                    }
+                    // Guarantee at least 5 recent messages
+                    if (relevantMessages.length === 0) {
+                        relevantMessages = messages.slice(-5);
                     }
 
                     return {
@@ -744,6 +747,76 @@ Bad queries: "SR3-12345", "this SR", "the issue"`,
                         sr_number: context.srNumber
                     }
                 };
+            }
+        }
+    },
+    {
+        name: 'search_product_docs',
+        description: 'Search Oracle Visual Builder and VBS official documentation',
+        parameters: {
+            type: 'object',
+            properties: {
+                query: { type: 'string', description: 'What to search for in Oracle docs' },
+                product: {
+                    type: 'string',
+                    enum: ['visual_builder', 'vbs', 'both'],
+                    description: 'Which Oracle product docs to search'
+                }
+            },
+            required: ['query']
+        },
+        execute: async (params: any, _context: any) => {
+            try {
+                const QDRANT_URL = process.env.QDRANT_URL || 'http://localhost:6333';
+                const DOCS_COLLECTION = 'oracle_product_docs';
+
+                // Check if docs collection exists
+                const checkRes = await fetch(`${QDRANT_URL}/collections/${DOCS_COLLECTION}`);
+                if (!checkRes.ok) {
+                    return {
+                        success: false,
+                        error: 'Product docs collection not yet ingested',
+                        data: { results: [] }
+                    };
+                }
+
+                // Embed query using Ollama nomic-embed-text
+                const queryVector = await embedText(params.query);
+
+                // Build filter for product if specified
+                const filter = params.product && params.product !== 'both' ? {
+                    must: [{ key: 'product', match: { value: params.product } }]
+                } : undefined;
+
+                const searchRes = await fetch(
+                    `${QDRANT_URL}/collections/${DOCS_COLLECTION}/points/search`,
+                    {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({
+                            vector: queryVector,
+                            limit: 5,
+                            ...(filter && { filter }),
+                            with_payload: true
+                        })
+                    }
+                );
+
+                if (!searchRes.ok) throw new Error(`Qdrant search failed: ${searchRes.status}`);
+
+                const data = await searchRes.json() as any;
+                const results = (data.result || []).map((r: any) => ({
+                    text: r.payload?.text || '',
+                    title: r.payload?.title || '',
+                    url: r.payload?.source_url || '',
+                    product: r.payload?.product || '',
+                    score: r.score
+                }));
+
+                return { success: true, data: { results, count: results.length } };
+
+            } catch (error: any) {
+                return { success: false, error: error.message, data: { results: [] } };
             }
         }
     }

@@ -38,12 +38,6 @@ export function SidebarLayout() {
       handler: () => document.getElementById('search-input')?.focus(),
       description: 'Focus search',
     },
-    {
-      key: 'a',
-      ctrlKey: true,
-      handler: () => navigate('/analytics'),
-      description: 'Open analytics',
-    },
   ]);
 
   useEffect(() => {
@@ -157,9 +151,9 @@ export function SidebarLayout() {
   };
 
   return (
-    <div className="sr-grid bg-background">
+    <div className="flex h-screen w-screen overflow-hidden bg-background">
       {/* Left Sidebar */}
-      <aside className="border-r border-border bg-card flex flex-col">
+      <aside className="w-80 flex-shrink-0 h-full border-r border-border bg-card flex flex-col">
         {/* Header */}
         <div className="p-6 border-b border-border">
           <div className="flex items-center justify-between mb-6">
@@ -334,7 +328,7 @@ export function SidebarLayout() {
       </aside>
 
       {/* Main Content */}
-      <main className="overflow-hidden">
+      <main className="flex-1 h-full overflow-hidden min-w-0">
         <Outlet />
       </main>
 

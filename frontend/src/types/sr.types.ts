@@ -92,3 +92,37 @@ export interface ChatMessage {
 
 export type SRStatus = 'pending' | 'in_progress' | 'resolved' | 'closed';
 export type SeverityLevel = '1' | '2' | '3' | '4';
+
+export interface GeneratedTemplate {
+  id: string;
+  templateId: string;
+  templateName: string;
+  category: string;
+  content: string;
+  triggeredBy: 'file-upload' | 'chat' | 'manual' | 'auto';
+  fileContext?: { name: string; type?: string };
+  generatedAt: string;
+  srNumber: string;
+}
+
+export interface BugSummary {
+  bug_id: number;
+  subject: string;
+  status: number;
+  status_name: string;
+  severity: number;
+  severity_name: string;
+  assignee: string;
+  component: string;
+  release: string;
+  bug_type: string;
+  fix_release?: string;
+}
+
+export interface SystemEventMessage {
+  id: string;
+  role: 'system-event';
+  timestamp: string;
+  type: 'sr-loaded' | 'file-uploaded' | 'template-generated' | 'bug-found';
+  metadata: any;
+}

@@ -23,9 +23,10 @@ import {
 
 interface FileUploadPanelProps {
     srNumber: string;
+    onUploadSuccess?: (info: { fileName: string; fileType: string; id: string }) => void;
 }
 
-const FileUploadPanel: React.FC<FileUploadPanelProps> = ({ srNumber }) => {
+const FileUploadPanel: React.FC<FileUploadPanelProps> = ({ srNumber, onUploadSuccess }) => {
     const [files, setFiles] = useState<SRFile[]>([]);
     const [uploading, setUploading] = useState(false);
     const [loading, setLoading] = useState(true);
@@ -91,6 +92,12 @@ const FileUploadPanel: React.FC<FileUploadPanelProps> = ({ srNumber }) => {
             toast({
                 title: 'Upload successful',
                 description: `${result.filename} uploaded and queued for analysis`,
+            });
+
+            onUploadSuccess?.({
+                fileName: result.filename,
+                fileType: result.fileType || file.name.split('.').pop() || 'file',
+                id: String(result.fileId || Date.now()),
             });
 
             await loadFiles();

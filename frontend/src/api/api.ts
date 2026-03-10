@@ -28,6 +28,38 @@ export async function fetchSRChat(srNumber: string): Promise<ChatMessage[]> {
   return res.json();
 }
 
+export async function loadChatHistory(srNumber: string): Promise<ChatMessage[]> {
+  try {
+    const res = await fetch(`${API_BASE}/srs/${encodeURIComponent(srNumber)}/chats`);
+    if (!res.ok) return [];
+    const rows = await res.json() as Array<{
+      id?: number;
+      role: string;
+      content: string;
+      created_at?: string;
+    }>;
+    return rows.map((r, i) => ({
+      id: `db-${r.id ?? i}-${srNumber}`,
+      role: r.role as 'user' | 'assistant',
+      content: r.content,
+      timestamp: r.created_at ?? new Date().toISOString(),
+    }));
+  } catch {
+    return [];
+  }
+}
+
+export async function clearChatHistory(srNumber: string): Promise<boolean> {
+  try {
+    const res = await fetch(`${API_BASE}/srs/${encodeURIComponent(srNumber)}/chats`, {
+      method: 'DELETE',
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
 export async function sendSRChat(
   srNumber: string,
   question: string,
@@ -52,13 +84,14 @@ export async function sendSRChatStreaming(
   question: string,
   history: ChatMessage[],
   mode: 'quick' | 'deep',
-  selectedProduct: string, // ✅ ADD THIS PARAMETER
+  selectedProduct: string,
   useGroq: boolean,
   onChunk: (chunk: string) => void,
   onThought: (thought: string) => void,
   onComponent: (component: any) => void,
   onComplete: () => void,
-  onError: (error: string) => void
+  onError: (error: string) => void,
+  signal?: AbortSignal
 ): Promise<void> {
   console.log('[API] Sending chat with mode:', mode, 'product:', selectedProduct, 'useGroq:', useGroq);
 
@@ -70,9 +103,10 @@ export async function sendSRChatStreaming(
         question,
         history: history.slice(-10).map(m => ({ role: m.role, content: m.content })),
         mode,
-        product: selectedProduct, // ✅ ADD THIS
+        product: selectedProduct,
         useGroq
       }),
+      signal,
     });
 
     if (!response.ok) {
@@ -136,6 +170,11 @@ export async function sendSRChatStreaming(
     console.log('[API] Stream ended naturally');
     onComplete();
   } catch (error: any) {
+    if (error.name === 'AbortError') {
+      console.log('[API] Chat stream aborted by user');
+      onComplete();
+      return;
+    }
     console.error('[API] Chat streaming error:', error);
     onError(error.message || 'Connection failed');
   }
@@ -613,5 +652,119 @@ export async function executeSRAction(srNumber: string, actionId: string): Promi
   if (!res.ok) throw new Error(`Failed to execute action: ${res.statusText}`);
   return res.json();
 }
+
+// ==================== Template Functions ====================
+
+export async function getTemplates(product?: string): Promise<{
+  success: boolean;
+  templates: any[];
+  grouped: Record<string, any[]>;
+}> {
+  const url = product
+    ? `${API_BASE}/api/templates?product=${encodeURIComponent(product)}`
+    : `${API_BASE}/api/templates`;
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(`Failed to fetch templates: ${res.statusText}`);
+  return res.json();
+}
+
+export async function fillTemplateAPI(
+  srNumber: string,
+  templateId: string,
+  options?: {
+    triggeredBy?: string;
+    fileContext?: { name: string; type?: string };
+    additionalContext?: string;
+    useGroq?: boolean;
+  }
+): Promise<any> {
+  const res = await fetch(`${API_BASE}/api/sr/${encodeURIComponent(srNumber)}/template`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ templateId, ...options }),
+  });
+  if (!res.ok) throw new Error(`Failed to fill template: ${res.statusText}`);
+  return res.json();
+}
+
+export async function getGeneratedTemplates(srNumber: string): Promise<{
+  success: boolean;
+  templates: any[];
+}> {
+  const res = await fetch(`${API_BASE}/api/sr/${encodeURIComponent(srNumber)}/generated-templates`);
+  if (!res.ok) throw new Error(`Failed to fetch generated templates: ${res.statusText}`);
+  return res.json();
+}
+
+export async function deleteGeneratedTemplate(srNumber: string, id: string): Promise<boolean> {
+  const res = await fetch(
+    `${API_BASE}/api/sr/${encodeURIComponent(srNumber)}/generated-templates/${id}`,
+    { method: 'DELETE' }
+  );
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ error: res.statusText }));
+    throw new Error(err.error ?? 'Delete failed');
+  }
+  const data = await res.json();
+  return data.success as boolean;
+}
+
+export async function updateGeneratedTemplate(
+  srNumber: string,
+  id: string,
+  content: string
+): Promise<boolean> {
+  const res = await fetch(
+    `${API_BASE}/api/sr/${encodeURIComponent(srNumber)}/generated-templates/${id}`,
+    {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ content }),
+    }
+  );
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ error: res.statusText }));
+    throw new Error(err.error ?? 'Update failed');
+  }
+  const data = await res.json();
+  return data.success as boolean;
+}
+
+export async function getSRBugs(srNumber: string): Promise<{ success: boolean; bugs: any[] }> {
+  const res = await fetch(`${API_BASE}/api/sr/${encodeURIComponent(srNumber)}/bugs`);
+  if (!res.ok) throw new Error(`Failed to fetch SR bugs: ${res.statusText}`);
+  return res.json();
+}
+
+export async function getCapabilities(): Promise<{
+  groq: boolean;
+  bugdb: boolean;
+  ollama: boolean;
+  checkedAt: string | null;
+}> {
+  const res = await fetch(`${API_BASE}/api/capabilities`);
+  if (!res.ok) throw new Error(`Failed to fetch capabilities: ${res.statusText}`);
+  return res.json();
+}
+
+export async function reviseDraft(
+  srNumber: string,
+  currentDraft: string,
+  instruction: string,
+  useGroq: boolean
+): Promise<string> {
+  const res = await fetch(`${API_BASE}/srs/${srNumber}/draft/revise`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ currentDraft, instruction, useGroq }),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ error: res.statusText }));
+    throw new Error(err.error ?? 'Revision failed');
+  }
+  const data = await res.json();
+  return data.draft as string;
+}
+
 
 

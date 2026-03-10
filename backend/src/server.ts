@@ -11,6 +11,7 @@ import {
   getSRMessages,
   insertChatMessage,
   getSRChats,
+  deleteSRChats,
   saveAnalysis,
   getAnalysis,
   saveKBLinks,
@@ -21,8 +22,19 @@ import {
   getSRFiles,
   getFileById,
   updateFileAnalysis,
-  deleteFileByNumber
+  deleteFileByNumber,
+  getAllTemplates,
+  getTemplateById,
+  saveGeneratedTemplate,
+  getGeneratedTemplatesForSR,
+  deleteGeneratedTemplate,
+  updateGeneratedTemplate,
+  upsertTemplate,
 } from './db.js';
+import { seedTemplates } from './seed-templates.js';
+import { getBug, createBug, extractBugIds, bugStatusLabel, bugSeverityLabel } from './bugdb.js';
+import { detectCapabilities, CAPS } from './capabilities.js';
+import { getBugFromCache, cacheBug } from './db.js';
 import {
   createJob,
   getJob,
@@ -37,10 +49,10 @@ import {
   getJobStats,
   type KBLink,
 } from './jobs.js';
-import { generateKbQuery, generateSRSummary, generateChatResponse, generateChatResponseWithVectorSearch, generateChatResponseWithModel } from './llm.js';
+import { generateKbQuery, generateSRSummary, generateChatResponseWithModel, groq, GROQ_MODEL } from './llm.js';
 
 import { indexSR, searchSRChunks } from './vector.js';
-import { Agent } from './agent-v2.js';
+import { Agent, getSRAnalysisFromCache } from './agent-v2.js';
 import { embedText } from './llm.js';
 import { testSlackConnection } from './slack.js';
 import multer from 'multer';
@@ -67,6 +79,49 @@ app.use(cors());
 app.use(express.json({ limit: '10mb' }));
 
 const PORT = process.env.PORT || 3000;
+
+function postProcessTemplate(filled: string): string {
+  return filled
+    // Strip parenthetical hints from field labels: "Owner (Who):" → "Owner:"
+    .replace(/^(\w[\w\s\/]+)\s*\([^)]+\)\s*:/gm, '$1:')
+    // Strip angle-bracket placeholders the LLM missed
+    .replace(/<[^>]{3,60}>/g, '')
+    // Collapse 3+ blank lines to 2
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+function normalizeAssignedTo(srData: any): any {
+  srData.assigned_to =
+    srData.assigned_to ||
+    srData.assigned_engineer ||
+    srData.owner ||
+    null;
+
+  // If still null, extract from the first non-automated oracle.com message author
+  if (!srData.assigned_to) {
+    const messages: any[] = srData.messages || [];
+    const firstOracleMsg = messages.find((m: any) => {
+      const author = (m.author || '').toLowerCase();
+      return author.includes('@oracle.com')
+        && !author.includes('cmos-')
+        && !author.includes('notification')
+        && !author.includes('automation')
+        && !author.includes('file-management')
+        && !author.includes('setup@');
+    });
+    if (firstOracleMsg) {
+      const emailUser = firstOracleMsg.author.split('@')[0];
+      srData.assigned_to = emailUser
+        .split('.')
+        .map((w: string) => w.charAt(0).toUpperCase() + w.slice(1))
+        .join(' ');
+    }
+  }
+
+  srData.assigned_to = srData.assigned_to || 'Oracle Support';
+  return srData;
+}
 
 // Configure multer for file uploads
 const storage = multer.diskStorage({
@@ -163,6 +218,75 @@ async function analyzeFileAsync(
 
 // Initialize database
 initializeDatabase();
+// Seed default templates (idempotent — skips if already seeded)
+seedTemplates();
+// Upsert any new/updated templates (runs on every startup, safe to re-run)
+upsertTemplate({
+  id: 'escalation-update',
+  name: 'Escalation Update',
+  category: 'Non-ODM',
+  trigger: 'manual',
+  sort_order: 9,
+  structure: `ESCALATION UPDATE: <Date & Time>
+
+CUSTOMER NAME:
+TEMPERATURE: <Hot / Warm / Cold>
+
+PRODUCT(S):
+
+SERVICE REQUEST: <SR Number>
+SR SUB-STATUS: <CUS, DEV, SUP, OPS>
+SEVERITY:
+SR Escalation Level: <L1, L2, Non-Esc>
+BUG/JIRA:
+
+ISSUE SUMMARY:
+
+
+CURRENT STATUS:
+
+
+NEXT ACTION(s):
+- Who:
+- What:
+- When:
+
+RELATED SR(s) (If any):
+
+HISTORY:`,
+  fill_prompt: `Fill this Escalation Update template using the rules below for each field:
+
+ESCALATION UPDATE date/time: today's date and current time in format "YYYY-MM-DD HH:MM UTC"
+CUSTOMER NAME: primary customer contact's full name from SR metadata or messages
+TEMPERATURE: infer from customer tone and urgency —
+  Hot = customer mentioned business impact, go-live risk, repeated outages, escalated language, or explicit frustration
+  Warm = customer is engaged, following up regularly, mild urgency
+  Cold = routine SR, no urgency signals
+PRODUCT(S): exact Oracle product name from SR metadata
+SR Number: exact SR number
+SR SUB-STATUS: pick ONE based on current state —
+  CUS = waiting for customer to provide info, test a fix, or confirm
+  DEV = bug filed, waiting on dev team or engineering
+  SUP = oracle support actively investigating, customer is responsive
+  OPS = waiting on OPS or infrastructure team action
+SEVERITY: exact severity from SR metadata
+SR Escalation Level: infer from SR metadata escalation field —
+  L1 = executive escalation
+  L2 = manager escalation
+  Non-Esc = not escalated
+BUG/JIRA: any bug ID or Jira ticket mentioned in SR messages or Slack threads, or "None" if absent
+ISSUE SUMMARY: 2-3 sentences — what the customer is experiencing, which product/component, business impact
+CURRENT STATUS: 2-3 sentences — what has been investigated so far, current state, what is blocking resolution
+NEXT ACTION(s): most important next step only —
+  Who: specific person or team (engineer name, dev team, customer name)
+  What: exact action in one sentence
+  When: specific timeframe (today, within 24hrs, by YYYY-MM-DD)
+RELATED SR(s): any related SR numbers mentioned in messages, or "None"
+HISTORY: chronological bullet list using exact timestamps from SR —
+  format each as "YYYY-MM-DD: <what happened>"
+  include: first customer report, key engineer actions, customer responses, fixes tried, escalations
+  minimum 3 bullets, maximum 8 bullets`,
+});
 // Test Slack connection
 testSlackConnection();
 
@@ -342,6 +466,28 @@ app.post('/srs/:srNumber/files', upload.single('file'), async (req, res) => {
 
     // Start analysis asynchronously
     analyzeFileAsync(fileId as number, file.path, fileType, file.originalname);
+
+    // Fire-and-forget: auto-fill ODM Data Collection template for uploaded files
+    const dataTpl = getTemplateById('odm-data-collection');
+    if (dataTpl) {
+      const inferredType =
+        fileType === 'har' ? 'HAR' :
+        fileType === 'screenshot' ? 'screenshot' :
+        fileType === 'log' ? 'log' : 'file';
+      new Agent(sr as any).fillTemplate(dataTpl, true, { name: file.originalname, type: inferredType })
+        .then(content => {
+          saveGeneratedTemplate({
+            id: crypto.randomUUID(),
+            srNumber,
+            templateId: 'odm-data-collection',
+            content,
+            triggeredBy: 'file-upload',
+            fileName: file.originalname,
+          });
+          console.log(`[Templates] Auto-filled ODM Data Collection for ${file.originalname}`);
+        })
+        .catch((e: any) => console.error('[Templates] Auto-fill failed:', e.message));
+    }
 
     res.json({
       success: true,
@@ -631,6 +777,58 @@ app.get('/srs/:srNumber/chats', (req, res) => {
   }
 });
 
+app.delete('/srs/:srNumber/chats', (req, res) => {
+  const { srNumber } = req.params;
+  try {
+    const sr = getSRByNumber(srNumber);
+    if (!sr) return res.status(404).json({ error: 'SR not found' });
+    deleteSRChats((sr as SRData).id);
+    res.json({ success: true });
+  } catch (error: any) {
+    console.error('[SR Chats] Delete error:', error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// ============================================
+// PROACTIVE SIGNALS ENDPOINT
+// ============================================
+app.get('/sr/:srNumber/proactive-signals', (req, res) => {
+  const { srNumber } = req.params;
+  const sr = getSRByNumber(srNumber) as any;
+  if (!sr) return res.json({ signals: [] });
+
+  const signals: { icon: string; text: string }[] = [];
+
+  // Status-based: waiting on customer with days elapsed
+  if (sr.status?.toLowerCase().includes('wait')) {
+    const lastUpdate = sr.updated_date ? new Date(sr.updated_date) : null;
+    if (lastUpdate && !isNaN(lastUpdate.getTime())) {
+      const days = Math.floor((Date.now() - lastUpdate.getTime()) / 86_400_000);
+      signals.push({ icon: '⏳', text: `Waiting on customer · ${days}d` });
+    } else {
+      signals.push({ icon: '⏳', text: 'Waiting on customer' });
+    }
+  }
+
+  // From preAnalysis cache (warm after first chat message)
+  const analysis = getSRAnalysisFromCache(srNumber);
+  if (analysis?.keyFacts?.length) {
+    const interesting = analysis.keyFacts
+      .filter(f => /\d|→|changed|limit|error|ORA-|bug|fail/i.test(f))
+      .slice(0, 2);
+    for (const fact of interesting) {
+      signals.push({ icon: '⚠️', text: fact.length > 60 ? fact.substring(0, 57) + '…' : fact });
+    }
+    // Fallback: show root cause hint if no key facts matched
+    if (signals.length === 0 && analysis.hypothesis) {
+      signals.push({ icon: '💡', text: analysis.hypothesis.substring(0, 60) });
+    }
+  }
+
+  res.json({ signals });
+});
+
 // ============================================
 // SR ANALYSIS ENDPOINT
 // ============================================
@@ -774,6 +972,61 @@ app.get('/kb-search/:jobId/status', (req, res) => {
 });
 
 // ============================================
+// DRAFT REVISION ENDPOINT
+// ============================================
+
+app.post('/srs/:srNumber/draft/revise', async (req, res) => {
+  const { srNumber } = req.params;
+  const { currentDraft, instruction, useGroq: preferGroq } = req.body;
+  if (!currentDraft || !instruction)
+    return res.status(400).json({ error: 'currentDraft and instruction required' });
+  if (!getSRByNumber(srNumber))
+    return res.status(404).json({ error: 'SR not found' });
+
+  const prompt = `You are revising a draft customer response for Oracle SR ${srNumber}.
+
+CURRENT DRAFT:
+${currentDraft}
+
+REVISION INSTRUCTION: ${instruction}
+
+Rules:
+- Apply ONLY the requested change
+- Preserve tone and structure of the original unless asked to change it
+- Return ONLY the revised draft, nothing else`;
+
+  try {
+    let revised = '';
+    if (preferGroq && CAPS.groq && groq) {
+      const r = await groq.chat.completions.create({
+        model: GROQ_MODEL,
+        messages: [{ role: 'user', content: prompt }],
+        temperature: 0.3, max_tokens: 500,
+      });
+      revised = r.choices[0]?.message?.content?.trim() ?? '';
+    } else {
+      const ollamaRes = await fetch(
+        `${process.env.OLLAMA_URL ?? 'http://localhost:11434'}/api/generate`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            model: process.env.OLLAMA_MODEL ?? 'gemma3:latest',
+            prompt, stream: false,
+            options: { temperature: 0.3, num_predict: 500 }
+          })
+        }
+      );
+      if (ollamaRes.ok) revised = ((await ollamaRes.json()) as any).response?.trim() ?? '';
+    }
+    if (!revised) return res.status(500).json({ error: 'Revision failed' });
+    res.json({ draft: revised });
+  } catch (e: any) {
+    res.status(500).json({ error: e.message });
+  }
+});
+
+// ============================================
 // SR CHAT ENDPOINT (with persistence)
 // ============================================
 
@@ -796,7 +1049,21 @@ app.post('/sr/:srNumber/chat', async (req, res) => {
     const files = getSRFiles(srNumber);
     const srId = (sr as SRData).id;
     const messages = getSRMessages(srId);
+
+    // Merge DB history (base) with session history from frontend (extends/overrides)
+    const dbChats = getSRChats(srId);
+    const dbHistory = dbChats
+      .slice(-20)
+      .map((c: any) => ({ role: c.role as 'user' | 'assistant', content: c.content }));
+    const sessionHistory: Array<{ role: string; content: string }> = history ?? [];
+    const mergedHistory = [
+      ...dbHistory,
+      ...sessionHistory.filter(h => !dbHistory.some(d => d.content === h.content)),
+    ];
+    console.log(`[SR Chat] Merged ${dbHistory.length} DB messages with ${sessionHistory.length} session messages`);
+
     const srData: SRData = { ...(sr as SRData), messages, files };
+    normalizeAssignedTo(srData);
 
     // ✅ FIXED
     res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
@@ -804,6 +1071,7 @@ app.post('/sr/:srNumber/chat', async (req, res) => {
     res.setHeader('Connection', 'keep-alive');
     res.flushHeaders();
 
+    req.on('close', () => { /* SSE close — may fire early on header flush; handled via res.writableEnded */ });
 
     let fullAnswer = '';
 
@@ -839,7 +1107,7 @@ app.post('/sr/:srNumber/chat', async (req, res) => {
           },
           product || 'auto',
           useGroq || false,
-          history || []
+          mergedHistory
         );
 
         // Clear thoughts before streaming answer
@@ -847,6 +1115,7 @@ app.post('/sr/:srNumber/chat', async (req, res) => {
 
         // Stream the answer character by character
         for (const char of fullAnswer) {
+          if (res.writableEnded || res.destroyed) break;
           res.write(`data: ${JSON.stringify({
             type: 'chunk',
             content: char
@@ -873,7 +1142,7 @@ app.post('/sr/:srNumber/chat', async (req, res) => {
         await generateChatResponseWithModel(
           srData,
           question,
-          history || [],
+          mergedHistory,
           useGroq || false,  // ✅ Pass model preference
           (chunk: string) => {
             fullAnswer += chunk;
@@ -900,7 +1169,8 @@ app.post('/sr/:srNumber/chat', async (req, res) => {
     res.write(`data: ${JSON.stringify({ type: 'done' })}\n\n`);
     res.end();
 
-    // Save to database
+    // NOTE: better-sqlite3 is synchronous — safe to run after res.end().
+    // If migrating to async DB, move these before res.end().
     insertChatMessage(srId, 'user', question);
     insertChatMessage(srId, 'assistant', fullAnswer);
 
@@ -950,9 +1220,249 @@ app.delete('/srs/:srNumber', (req, res) => {
 
 
 // ============================================
-// START SERVER
+// TEMPLATE ROUTES
 // ============================================
-app.listen(PORT, () => {
-  console.log(`\n🚀 Server running on http://localhost:${PORT}`);
-  console.log(`📊 Stats: http://localhost:${PORT}/stats\n`);
+
+// GET /api/templates — list all available templates grouped by category
+app.get('/api/templates', (_req, res) => {
+  try {
+    const product = _req.query.product as string | undefined;
+    const templates = getAllTemplates(product);
+    const grouped = templates.reduce((acc: Record<string, any[]>, t: any) => {
+      if (!acc[t.category]) acc[t.category] = [];
+      acc[t.category].push(t);
+      return acc;
+    }, {});
+    res.json({ success: true, templates, grouped });
+  } catch (e: any) {
+    res.status(500).json({ error: e.message });
+  }
+});
+
+// POST /api/sr/:srNumber/template — fill a specific template with LLM
+app.post('/api/sr/:srNumber/template', async (req, res) => {
+  const { srNumber } = req.params;
+  const { templateId, triggeredBy = 'manual', fileContext, additionalContext, useGroq = false } = req.body;
+
+  try {
+    const sr = getSRByNumber(srNumber);
+    if (!sr) return res.status(404).json({ error: 'SR not found' });
+
+    const template = getTemplateById(templateId);
+    if (!template) return res.status(404).json({ error: `Template '${templateId}' not found` });
+
+    const srMessages = getSRMessages((sr as any).id);
+    const srData = { ...(sr as any), messages: srMessages, files: [] };
+    normalizeAssignedTo(srData);
+
+    const agent = new Agent(srData);
+    const content: string = await agent.fillTemplate(template, true, fileContext, additionalContext);
+    const processed = postProcessTemplate(content);
+
+    if (!content || content.trim().length < 20) {
+      return res.status(500).json({
+        error: 'Template fill returned empty content',
+        hint: 'Groq API key may not be configured, or SR has insufficient message data',
+      });
+    }
+
+    const id = crypto.randomUUID();
+    saveGeneratedTemplate({ id, srNumber, templateId, content, triggeredBy, fileName: fileContext?.name });
+
+    res.json({
+      success: true,
+      id,
+      templateId,
+      templateName: template.name,
+      category: template.category,
+      content: processed,
+      triggeredBy,
+      fileContext: fileContext || null,
+      generatedAt: new Date().toISOString(),
+    });
+  } catch (e: any) {
+    console.error('[Template Fill] Error:', e.message);
+    res.status(500).json({ error: e.message });
+  }
+});
+
+// GET /api/sr/:srNumber/generated-templates — fetch all filled templates for an SR
+app.get('/api/sr/:srNumber/generated-templates', (req, res) => {
+  try {
+    const templates = getGeneratedTemplatesForSR(req.params.srNumber);
+    res.json({ success: true, templates });
+  } catch (e: any) {
+    res.status(500).json({ error: e.message });
+  }
+});
+
+// DELETE /api/sr/:srNumber/generated-templates/:id — delete a generated template
+app.delete('/api/sr/:srNumber/generated-templates/:id', (req, res) => {
+  const { id } = req.params;
+  try {
+    const deleted = deleteGeneratedTemplate(id);
+    if (deleted) {
+      res.json({ success: true });
+    } else {
+      res.status(404).json({ error: 'Template not found' });
+    }
+  } catch (e: any) {
+    res.status(500).json({ error: e.message });
+  }
+});
+
+// PATCH /api/sr/:srNumber/generated-templates/:id — update content of a generated template
+app.patch('/api/sr/:srNumber/generated-templates/:id', (req, res) => {
+  const { id } = req.params;
+  const { content } = req.body;
+  if (!content || typeof content !== 'string') {
+    return res.status(400).json({ error: 'content is required' });
+  }
+  try {
+    const updated = updateGeneratedTemplate(id, content.trim());
+    if (updated) {
+      res.json({ success: true, id });
+    } else {
+      res.status(404).json({ error: 'Template not found' });
+    }
+  } catch (e: any) {
+    res.status(500).json({ error: e.message });
+  }
+});
+
+// ============================================
+// BUG DB ROUTES
+// ============================================
+
+// In server-4.ts — temporary debug route:
+app.get('/api/bugdb-test', async (req, res) => {
+    const { getAccessToken, getBug, isBugDBConfigured } = await import('./bugdb.js');
+
+    if (!isBugDBConfigured()) {
+        return res.json({ status: 'not_configured' });
+    }
+
+    const steps: any[] = [];
+
+    // Step 1: Token
+    try {
+        const token = await getAccessToken();
+        steps.push({ step: 'token', status: '✅', length: token.length });
+    } catch (e: any) {
+        steps.push({ step: 'token', status: '❌', error: e.message, code: e.code });
+        return res.json({ steps });
+    }
+
+    // Step 2: Fetch a known bug
+    try {
+        const bug = await getBug(38856934);
+        steps.push({ 
+            step: 'getBug(38856934)', 
+            status: bug ? '✅' : '⚠️ null returned',
+            data: bug ? { subject: bug.subject, status: bug.status } : null
+        });
+    } catch (e: any) {
+        steps.push({ step: 'getBug', status: '❌', error: e.message, code: e.code });
+    }
+
+    res.json({ steps });
+});
+
+
+// GET /api/bug/:bugId — fetch a single bug (with 30-min cache)
+app.get('/api/bug/:bugId', async (req, res) => {
+  const bugId = parseInt(req.params.bugId);
+  if (isNaN(bugId)) return res.status(400).json({ error: 'Invalid bug ID' });
+
+  try {
+    const cached = getBugFromCache(bugId);
+    if (cached) return res.json({ success: true, bug: cached, fromCache: true });
+
+    const bug = await getBug(bugId);
+    if (!bug) return res.status(404).json({ error: `Bug ${bugId} not found` });
+
+    const enriched = {
+      ...bug,
+      status_name: bugStatusLabel(bug.status),
+      severity_name: bugSeverityLabel(bug.severity),
+    };
+    cacheBug(bugId, enriched, req.query.srNumber as string | undefined);
+    res.json({ success: true, bug: enriched, fromCache: false });
+  } catch (e: any) {
+    res.status(500).json({ error: e.message });
+  }
+});
+
+// GET /api/sr/:srNumber/bugs — extract bug IDs from SR messages and fetch all
+app.get('/api/sr/:srNumber/bugs', async (req, res) => {
+  const { srNumber } = req.params;
+  try {
+    const sr = getSRByNumber(srNumber) as any;
+    if (!sr) return res.status(404).json({ error: 'SR not found' });
+
+    const messages = getSRMessages(sr.id) as any[];
+    const allText = messages.map((m: any) => m.content_text || '').join(' ');
+    // Also scan problem_description
+    const fullText = `${sr.problem_description || ''} ${allText}`;
+    const bugIds = extractBugIds(fullText);
+
+    if (bugIds.length === 0) return res.json({ success: true, bugs: [] });
+
+    const bugs = await Promise.all(
+      bugIds.map(async (id) => {
+        const cached = getBugFromCache(id);
+        if (cached) return cached;
+        const bug = await getBug(id);
+        if (!bug) return null;
+        const enriched = {
+          ...bug,
+          status_name: bugStatusLabel(bug.status),
+          severity_name: bugSeverityLabel(bug.severity),
+        };
+        cacheBug(id, enriched, srNumber);
+        return enriched;
+      })
+    );
+
+    res.json({ success: true, bugs: bugs.filter(Boolean) });
+  } catch (e: any) {
+    res.status(500).json({ error: e.message });
+  }
+});
+
+// POST /api/sr/:srNumber/bug — create a new bug from SR context
+app.post('/api/sr/:srNumber/bug', async (req, res) => {
+  const { srNumber } = req.params;
+  const { payload } = req.body;
+  if (!payload) return res.status(400).json({ error: 'Missing payload' });
+
+  try {
+    const result = await createBug(payload);
+    if (!result) return res.status(500).json({ error: 'Bug creation failed' });
+
+    console.log(`[BugDB] Created Bug ${result.bug_id} for SR ${srNumber}`);
+    res.json({ success: true, bugId: result.bug_id, ...result });
+  } catch (e: any) {
+    res.status(500).json({ error: e.message });
+  }
+});
+
+// GET /api/capabilities — frontend polls to show VPN / model availability
+app.get('/api/capabilities', (_req, res) => {
+  res.json({
+    groq: CAPS.groq,
+    bugdb: CAPS.bugdb,
+    ollama: CAPS.ollama,
+    checkedAt: CAPS.checkedAt,
+  });
+});
+
+// ============================================
+// START SERVER (after capability detection)
+// ============================================
+detectCapabilities().then(() => {
+  app.listen(PORT, () => {
+    console.log(`\n🚀 Server running on http://localhost:${PORT}`);
+    console.log(`📊 Stats: http://localhost:${PORT}/stats\n`);
+  });
 });

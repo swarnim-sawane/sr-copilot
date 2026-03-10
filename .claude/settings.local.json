@@ -1,7 +1,16 @@
 {
   "permissions": {
+    "allow": [
+      "Bash(npx tsc --noEmit)",
+      "Bash(grep -n \"^//.*function generateFallbackSummary\\\\|^// function generateFallbackSummary\" \"c:\\\\Users\\\\ssawane\\\\Documents\\\\Work\\\\perplexity-clone\\\\kb-mcp-tool - Copy\\\\backend\\\\src\\\\llm.ts\")",
+      "Read(//c/Users/ssawane/.claude/plans/**)",
+      "Bash(node -e \"require\\(''pdf-parse''\\)\")",
+      "Bash(npm install pdf-parse)",
+      "Bash(npm install --save-dev @types/pdf-parse)"
+    ],
     "additionalDirectories": [
-      "C:\\Users\\ssawane\\.claude\\projects\\c--Users-ssawane-Documents-Work-perplexity-clone-kb-mcp-tool---Copy"
+      "C:\\Users\\ssawane\\.claude\\projects\\c--Users-ssawane-Documents-Work-perplexity-clone-kb-mcp-tool---Copy",
+      "c:\\Users\\ssawane\\.claude\\plans"
     ]
   }
 }

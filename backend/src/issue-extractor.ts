@@ -16,12 +16,12 @@ const PRODUCT_CHANNEL_MAP: Record<string, {
   description: string 
 }> = {
   'vbcs': {
-    channels: ['help-visualbuilder', 'help-vb-studio'],
+    channels: ['help-vb-studio', 'help-visualbuilder', 'vbs-support-coord'],
     useSlack: true,
     description: 'Visual Builder Cloud Service'
   },
   'visual builder': {
-    channels: ['help-visualbuilder', 'help-vb-studio'],
+    channels: ['help-vb-studio', 'help-visualbuilder', 'vbs-support-coord'],
     useSlack: true,
     description: 'Visual Builder Cloud Service'
   },
@@ -95,7 +95,7 @@ export function extractIssueFromSR(
     'OCI': ['oci', 'cloud infrastructure', 'tenancy'],
   };
   const channelMap: Record<string, string[]> = {
-    'Visual Builder Studio': ['help-vbstudio', 'help-visualbuilder'],
+    'Visual Builder Studio': ['help-vb-studio', 'help-visualbuilder', 'vbs-support-coord'],
     'Oracle Fusion': ['help-fusion', 'help-hcm'],
     'Redwood': ['help-redwood', 'help-vbstudio'],
     'OCI': ['help-oci'],
