@@ -1,5 +1,5 @@
-import { useState, useRef, useEffect } from 'react';
-import { Send, Loader2, Copy, Check, Sparkles, Trash2, Download, RotateCcw, Brain, Package, Zap, ClipboardList, Square } from 'lucide-react';
+import { useState, useRef, useEffect, useCallback } from 'react';
+import { Send, Loader2, Copy, Check, Sparkles, Trash2, Download, RotateCcw, Brain, Package, Zap, ClipboardList, Square, ExternalLink, ChevronRight, CornerDownRight, Globe, FileText, MessageCircle, Hash, Link2, PenLine, Search, Crosshair, ArrowDownUp, BarChart3 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Textarea } from '@/components/ui/textarea';
 import { Card } from '@/components/ui/card';
@@ -65,7 +65,9 @@ export function ChatInterface({ srNumber, srTitle, srProduct, srSeverity, messag
   const [currentThought, setCurrentThought] = useState<string>('');
   const [isThinking, setIsThinking] = useState(false);
   const messagesEndRef = useRef<HTMLDivElement>(null);
+  const scrollContainerRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const userScrolledUpRef = useRef(false);
   const abortControllerRef = useRef<AbortController | null>(null);
   const [searchMode, setSearchMode] = useState<'quick' | 'deep'>('quick');
   const [streamingMessageId, setStreamingMessageId] = useState<string | null>(null);
@@ -82,11 +84,49 @@ export function ChatInterface({ srNumber, srTitle, srProduct, srSeverity, messag
   const [proactiveSignals, setProactiveSignals] = useState<{ icon: string; text: string }[]>([]);
   const [clearDialogOpen, setClearDialogOpen] = useState(false);
 
+  // Perplexity-style metadata per message
+  interface MsgSource { n: number; url: string; title: string; domain: string; type: string; }
+  interface MsgMeta { sources: MsgSource[]; followUps: string[]; toolCount?: number; sourceCount?: number; }
+  const [msgMeta, setMsgMeta] = useState<Record<string, MsgMeta>>(() => {
+    try {
+      const saved = localStorage.getItem(`sr_meta_${srNumber}`);
+      return saved ? JSON.parse(saved) : {};
+    } catch { return {}; }
+  });
+
+  // Persist msgMeta to localStorage whenever it changes
+  useEffect(() => {
+    if (Object.keys(msgMeta).length > 0) {
+      localStorage.setItem(`sr_meta_${srNumber}`, JSON.stringify(msgMeta));
+    }
+  }, [msgMeta, srNumber]);
+
+  // Restore msgMeta when SR changes
+  useEffect(() => {
+    try {
+      const saved = localStorage.getItem(`sr_meta_${srNumber}`);
+      setMsgMeta(saved ? JSON.parse(saved) : {});
+    } catch { setMsgMeta({}); }
+  }, [srNumber]);
+
   const { templates, availableTemplates, loadingTemplateId, fillTemplate } = useTemplates(srNumber);
 
+  // Smart scroll: only auto-scroll if user is near the bottom
   useEffect(() => {
-    scrollToBottom();
+    if (!userScrolledUpRef.current) scrollToBottom();
   }, [session.messages, currentThought]);
+
+  // Detect manual scroll-up
+  useEffect(() => {
+    const el = scrollContainerRef.current;
+    if (!el) return;
+    const onScroll = () => {
+      const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+      userScrolledUpRef.current = distFromBottom > 150;
+    };
+    el.addEventListener('scroll', onScroll, { passive: true });
+    return () => el.removeEventListener('scroll', onScroll);
+  }, []);
 
   // Restore from localStorage on mount; fall back to DB if localStorage is empty
   useEffect(() => {
@@ -172,9 +212,10 @@ export function ChatInterface({ srNumber, srTitle, srProduct, srSeverity, messag
     });
   }, [fileUploadEvent]);
 
-  const scrollToBottom = () => {
+  const scrollToBottom = useCallback(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  };
+    userScrolledUpRef.current = false;
+  }, []);
 
   const handleStop = () => {
     abortControllerRef.current?.abort();
@@ -301,6 +342,29 @@ export function ChatInterface({ srNumber, srTitle, srProduct, srSeverity, messag
           setIsThinking(false);
           setStreamingMessageId(null);
           setLoading(srNumber, false);
+        },
+        // ── Perplexity-style metadata callbacks ──
+        (sources: any[]) => {
+          setMsgMeta(prev => ({
+            ...prev,
+            [aiMsgId]: { ...prev[aiMsgId], sources: sources ?? [] },
+          }));
+        },
+        (followUps: string[]) => {
+          setMsgMeta(prev => ({
+            ...prev,
+            [aiMsgId]: { ...prev[aiMsgId], followUps: followUps ?? [] },
+          }));
+        },
+        (count: number, sourceCount: number) => {
+          setMsgMeta(prev => ({
+            ...prev,
+            [aiMsgId]: {
+              ...prev[aiMsgId],
+              toolCount: count,
+              sourceCount: sourceCount,
+            },
+          }));
         },
         controller.signal
       );
@@ -469,7 +533,7 @@ export function ChatInterface({ srNumber, srTitle, srProduct, srSeverity, messag
       )}
 
       {/* Messages */}
-      <div className="flex-1 overflow-y-auto overflow-x-hidden p-4 space-y-4">
+      <div ref={scrollContainerRef} className="flex-1 overflow-y-auto overflow-x-hidden p-4 space-y-4 scroll-smooth">
         {session.messages.length === 0 && !session.isLoading && !isThinking && (
           <div className="flex flex-col items-center justify-center h-full text-center px-6">
             <div className="w-12 h-12 rounded-2xl bg-primary/10 flex items-center justify-center mb-4">
@@ -521,7 +585,17 @@ export function ChatInterface({ srNumber, srTitle, srProduct, srSeverity, messag
           .sort((a, b) => a.ts - b.ts)
           .map(item => {
             if (item.type === 'message') return (
-              <MessageBubble key={item.key} message={item.data} onCopy={handleCopy} copiedId={copiedId} srNumber={srNumber} useGroq={useGroq} />
+              <MessageBubble
+                key={item.key}
+                message={item.data}
+                onCopy={handleCopy}
+                copiedId={copiedId}
+                srNumber={srNumber}
+                useGroq={useGroq}
+                meta={msgMeta[item.data.id]}
+                onFollowUp={(q: string) => handleSend(q)}
+                isStreaming={streamingMessageId === item.data.id}
+              />
             );
             if (item.type === 'file-event') return (
               <SystemEventCard key={item.key} message={item.data as SystemEventMessage} onFillTemplate={handleFillTemplate} loadingTemplateId={loadingTemplateId} />
@@ -538,7 +612,7 @@ export function ChatInterface({ srNumber, srTitle, srProduct, srSeverity, messag
                   <Brain className="h-4 w-4 text-primary" />
                   <div className="absolute -inset-1 bg-primary/20 rounded-full blur-sm"></div>
                 </div>
-                <span className="text-xs font-medium text-foreground/90">
+                <span className="text-xs font-semibold text-foreground/90 tracking-tight">
                   {searchMode === 'deep' ? 'Deep Search' : 'Analyzing'}
                 </span>
                 <div className="flex gap-1 ml-auto">
@@ -548,8 +622,8 @@ export function ChatInterface({ srNumber, srTitle, srProduct, srSeverity, messag
                 </div>
               </div>
               <div className="flex items-start gap-2.5">
-                <div className="w-1.5 h-1.5 bg-primary/70 rounded-full mt-1.5 flex-shrink-0"></div>
-                <span className="text-xs text-foreground/80 leading-relaxed thought-text break-words">
+                <ThoughtIcon text={currentThought} />
+                <span className="text-xs text-foreground/70 leading-relaxed thought-text break-words transition-opacity duration-300">
                   {currentThought}
                 </span>
               </div>
@@ -617,10 +691,11 @@ export function ChatInterface({ srNumber, srTitle, srProduct, srSeverity, messag
               onClick={() => handleSend('draft a response', 'deep')}
               disabled={session.isLoading}
               className="h-7 text-xs px-3 gap-1.5
-                         border-amber-300 dark:border-amber-700
-                         text-amber-700 dark:text-amber-300
-                         hover:bg-amber-50 dark:hover:bg-amber-900/30">
-              ✍️ Draft
+                         border-blue-400 dark:border-blue-600
+                         text-blue-600 dark:text-blue-400
+                         hover:bg-blue-50 dark:hover:bg-blue-900/30">
+              <PenLine className="h-3 w-3" />
+              Draft
             </Button>
           </div>
 
@@ -736,19 +811,201 @@ export function ChatInterface({ srNumber, srTitle, srProduct, srSeverity, messag
   );
 }
 
-// MessageBubble and DynamicComponent remain the same
+// ── Thought step icon ──────────────────────────────────────────────────────────────
+function ThoughtIcon({ text }: { text: string }) {
+  const cls = "h-3.5 w-3.5 mt-0.5 flex-shrink-0 text-primary/60";
+  const t = text.toLowerCase();
+  if (t.includes('extracting') || t.includes('searching'))
+    return <Search className={cls} />;
+  if (t.includes('real issue'))
+    return <Crosshair className={cls} />;
+  if (t.includes('retrieval') || t.includes('chunks') || t.includes('found'))
+    return <ArrowDownUp className={cls} />;
+  if (t.includes('evaluating') || t.includes('iteration'))
+    return <BarChart3 className={cls} />;
+  if (t.includes('synthesizing') || t.includes('grounded'))
+    return <Sparkles className={cls} />;
+  if (t.includes('error') || t.includes('unavailable') || t.includes('irrelevant'))
+    return <ExternalLink className={cls} />;
+  if (t.includes('sufficient') || t.includes('gathered'))
+    return <Check className={cls} />;
+  return <Brain className={cls} />;
+}
+
+// ── Inline citation chip helper ──────────────────────────────────────────────
+function CitedText({ text, sources }: { text: string; sources: Array<{ n: number; url: string; title: string; domain: string; type: string }> }) {
+  if (!sources?.length) return <>{text}</>;
+  const parts = text.split(/(\[\[?SOURCE\s*\d+\]\]?|\[\d+\])/i);
+  return (
+    <>
+      {parts.map((part, i) => {
+        const m = part.match(/\[\[?SOURCE\s*(\d+)\]\]?|\[(\d+)\]/i);
+        if (m) {
+          const n = parseInt(m[1] || m[2]);
+          const src = sources.find(s => s.n === n);
+          if (src && src.url) return (
+            <a key={i} href={src.url} target="_blank" rel="noopener noreferrer"
+              title={src.title}
+              className="inline-flex items-center justify-center
+                         w-[18px] h-[18px] rounded text-[10px] font-semibold
+                         bg-primary/10 text-primary border border-primary/20
+                         hover:bg-primary/20 mx-0.5 no-underline
+                         align-super leading-none transition-colors">
+              {n}
+            </a>
+          );
+          // No URL — render as plain badge
+          return (
+            <span key={i}
+              title={src?.title || `Source ${n}`}
+              className="inline-flex items-center justify-center
+                         w-[18px] h-[18px] rounded text-[10px] font-semibold
+                         bg-muted text-muted-foreground border border-border
+                         mx-0.5 align-super leading-none">
+              {n}
+            </span>
+          );
+        }
+        return <span key={i}>{part}</span>;
+      })}
+    </>
+  );
+}
+
+// ── Sources panel ─────────────────────────────────────────────────────────────
+function SourcesPanel({ sources, toolCount, sourceCount }: {
+  sources: Array<{ n: number; url: string; title: string; domain: string; type: string }>;
+  toolCount?: number;
+  sourceCount?: number;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  const count = sourceCount ?? sources.length;
+  if (!count && !toolCount) return null;
+
+  const TypeIcon = ({ type }: { type: string }) => {
+    const cls = "h-3.5 w-3.5";
+    switch (type) {
+      case 'slack': return <Hash className={`${cls} text-purple-400`} />;
+      case 'docs': return <FileText className={`${cls} text-blue-400`} />;
+      case 'sr': return <MessageCircle className={`${cls} text-amber-400`} />;
+      case 'web': return <Globe className={`${cls} text-emerald-400`} />;
+      default: return <Link2 className={`${cls} text-muted-foreground`} />;
+    }
+  };
+
+  return (
+    <div className="mt-3 pt-3 border-t border-border/40">
+      <button
+        onClick={() => setExpanded(p => !p)}
+        className="flex items-center gap-1.5 text-xs text-muted-foreground
+                   hover:text-foreground transition-colors group">
+        <ExternalLink className="h-3 w-3" />
+        <span>
+          {toolCount ? `Searched ${toolCount} iteration${toolCount !== 1 ? 's' : ''}` : ''}
+          {toolCount && count ? ' \u00b7 ' : ''}
+          {count ? `Reviewed ${count} source${count !== 1 ? 's' : ''}` : ''}
+        </span>
+        {sources.length > 0 && (
+          <ChevronRight className={`h-3 w-3 transition-transform duration-200
+                                    group-hover:text-foreground
+                                    ${expanded ? 'rotate-90' : ''}`} />
+        )}
+      </button>
+
+      {expanded && sources.length > 0 && (
+        <div className="grid grid-cols-2 gap-1.5 mt-2">
+          {sources.map(s => (
+            s.url ? (
+              <a key={s.n} href={s.url} target="_blank" rel="noopener noreferrer"
+                className="flex items-center gap-2 px-2.5 py-2 rounded-lg
+                           border border-border bg-muted/30
+                           hover:bg-muted/60 transition-colors
+                           text-xs text-foreground no-underline group min-w-0">
+                <span className="w-[18px] h-[18px] rounded bg-primary/10 text-primary
+                                 text-[10px] font-bold flex items-center justify-center
+                                 flex-shrink-0">
+                  {s.n}
+                </span>
+                <span className="flex-shrink-0"><TypeIcon type={s.type} /></span>
+                <div className="min-w-0 flex-1">
+                  <div className="truncate text-muted-foreground
+                                  group-hover:text-foreground transition-colors">
+                    {s.domain || s.title}
+                  </div>
+                </div>
+              </a>
+            ) : (
+              <div key={s.n}
+                className="flex items-center gap-2 px-2.5 py-2 rounded-lg
+                           border border-border bg-muted/30
+                           text-xs text-foreground min-w-0">
+                <span className="w-[18px] h-[18px] rounded bg-primary/10 text-primary
+                                 text-[10px] font-bold flex items-center justify-center
+                                 flex-shrink-0">
+                  {s.n}
+                </span>
+                <span className="flex-shrink-0"><TypeIcon type={s.type} /></span>
+                <div className="min-w-0 flex-1">
+                  <div className="truncate text-muted-foreground">{s.title}</div>
+                </div>
+              </div>
+            )
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ── Follow-ups panel ──────────────────────────────────────────────────────────
+function FollowUpsPanel({ followUps, onFollowUp }: {
+  followUps: string[];
+  onFollowUp: (q: string) => void;
+}) {
+  if (!followUps?.length) return null;
+  return (
+    <div className="mt-3 pt-3 border-t border-border/50">
+      <p className="text-[10px] text-muted-foreground uppercase tracking-wide mb-1.5 px-1">
+        Follow-ups
+      </p>
+      <div className="space-y-0.5">
+        {followUps.map((q, i) => (
+          <button key={i} onClick={() => onFollowUp(q)}
+            className="w-full text-left flex items-center gap-2
+                       px-2 py-1.5 rounded-md text-xs
+                       text-muted-foreground hover:text-foreground
+                       hover:bg-muted/50 transition-colors group">
+            <CornerDownRight className="h-3 w-3 flex-shrink-0
+                                        text-muted-foreground/50
+                                        group-hover:text-muted-foreground" />
+            {q}
+          </button>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+// ── Main MessageBubble ────────────────────────────────────────────────────────
+interface MBSource { n: number; url: string; title: string; domain: string; type: string; }
+interface MBMeta { sources: MBSource[]; followUps: string[]; toolCount?: number; sourceCount?: number; }
 interface MessageBubbleProps {
   message: ChatMessage;
   onCopy: (text: string, id: string) => void;
   copiedId: string | null;
   srNumber: string;
   useGroq: boolean;
+  meta?: MBMeta;
+  onFollowUp?: (q: string) => void;
+  isStreaming?: boolean;
 }
 
-function MessageBubble({ message, onCopy, copiedId, srNumber, useGroq }: MessageBubbleProps) {
+function MessageBubble({ message, onCopy, copiedId, srNumber, useGroq, meta, onFollowUp, isStreaming }: MessageBubbleProps) {
   const isUser = message.role === 'user';
   const isCopied = copiedId === message.id;
   const isComponent = (message as any).type === 'component';
+  const sources = meta?.sources ?? [];
+  const followUps = meta?.followUps ?? [];
 
   if (isComponent) {
     return <DynamicComponent message={message as ComponentMessage} />;
@@ -770,7 +1027,6 @@ function MessageBubble({ message, onCopy, copiedId, srNumber, useGroq }: Message
         </div>
       );
     } catch {
-      // Still streaming (partial JSON) — show loading placeholder
       return (
         <div className="flex justify-start">
           <div className="bg-amber-50 dark:bg-amber-950/30 border border-amber-200
@@ -783,6 +1039,46 @@ function MessageBubble({ message, onCopy, copiedId, srNumber, useGroq }: Message
       );
     }
   }
+
+  // Strip any raw HTML anchors and Sources block from content (safety net)
+  const cleanContent = !isUser
+    ? message.content
+        .replace(/<a[^>]*><\/a>/g, '')
+        .replace(/\n\n---\n\*\*Sources:\*\*[\s\S]*$/, '')
+        .trim()
+    : message.content;
+
+  // Custom p renderer — applies CitedText for inline citations
+  const pRenderer = ({ children, ...props }: any) => (
+    <p className="text-sm mb-2 last:mb-0 break-words" {...props}>
+      {Array.isArray(children)
+        ? children.map((child: any, idx: number) =>
+            typeof child === 'string'
+              ? <CitedText key={idx} text={child} sources={sources} />
+              : child
+          )
+        : typeof children === 'string'
+          ? <CitedText text={children} sources={sources} />
+          : children
+      }
+    </p>
+  );
+
+  // Custom li renderer — same inline citation support
+  const liRenderer = ({ children, ...props }: any) => (
+    <li className="text-sm break-words" {...props}>
+      {Array.isArray(children)
+        ? children.map((child: any, idx: number) =>
+            typeof child === 'string'
+              ? <CitedText key={idx} text={child} sources={sources} />
+              : child
+          )
+        : typeof children === 'string'
+          ? <CitedText text={children} sources={sources} />
+          : children
+      }
+    </li>
+  );
 
   return (
     <div className={`flex ${isUser ? 'justify-end' : 'justify-start'} group`}>
@@ -821,17 +1117,13 @@ function MessageBubble({ message, onCopy, copiedId, srNumber, useGroq }: Message
                       </div>
                     );
                   },
-                  p: ({ children, ...props }) => (
-                    <p className="text-sm mb-2 last:mb-0 break-words" {...props}>{children}</p>
-                  ),
+                  p: pRenderer,
+                  li: liRenderer,
                   ul: ({ children, ...props }) => (
                     <ul className="text-sm space-y-1 ml-4 break-words" {...props}>{children}</ul>
                   ),
                   ol: ({ children, ...props }) => (
                     <ol className="text-sm space-y-1 ml-4 break-words" {...props}>{children}</ol>
-                  ),
-                  li: ({ children, ...props }) => (
-                    <li className="text-sm break-words" {...props}>{children}</li>
                   ),
                   h1: ({ children, ...props }) => (
                     <h1 className="text-base font-semibold mb-2 break-words" {...props}>{children}</h1>
@@ -878,8 +1170,21 @@ function MessageBubble({ message, onCopy, copiedId, srNumber, useGroq }: Message
                   ),
                 }}
               >
-                {message.content}
+                {cleanContent}
               </ReactMarkdown>
+
+              {/* Sources + Follow-ups — always visible */}
+              <SourcesPanel
+                sources={sources}
+                toolCount={meta?.toolCount}
+                sourceCount={meta?.sourceCount}
+              />
+              {onFollowUp && (
+                <FollowUpsPanel
+                  followUps={followUps}
+                  onFollowUp={onFollowUp}
+                />
+              )}
             </div>
           )}
         </div>

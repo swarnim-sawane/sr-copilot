@@ -2,7 +2,7 @@
 import { embedText } from './llm.js';
 import { searchSRChunks } from './vector.js';
 import { createJob, getJob } from './jobs.js';
-import { searchSlackMessages } from './slack.js';
+import { searchSlackMessages, fetchThreadReplies } from './slack.js';
 import { getSRByNumber } from './db.js';
 
 export interface Tool {
@@ -375,18 +375,54 @@ Bad queries: "SR3-12345", "this SR", "the issue"`,
                     return true;
                 });
 
+                // Thread expansion pass
+                let expandedCount = 0;
+                const expandedMessages = await Promise.all(
+                    filtered.map(async (msg) => {
+                        if (!msg.thread_ts || msg.thread_ts === msg.timestamp) {
+                            return {
+                                text: msg.text.substring(0, 500),
+                                channel: msg.channel,
+                                user: msg.user,
+                                timestamp: msg.timestamp,
+                                url: msg.url,
+                            };
+                        }
+
+                        // Fetch replies for this thread
+                        const replies = await fetchThreadReplies(msg.channel, msg.thread_ts);
+                        if (replies.length === 0) {
+                            return {
+                                text: msg.text.substring(0, 500),
+                                channel: msg.channel,
+                                user: msg.user,
+                                timestamp: msg.timestamp,
+                                url: msg.url,
+                            };
+                        }
+
+                        expandedCount++;
+                        const fullThread = [msg.text, ...replies].join('\n---\n');
+                        return {
+                            text: fullThread.substring(0, 1500), // cap at 1500 to avoid context explosion
+                            channel: msg.channel,
+                            user: msg.user,
+                            timestamp: msg.timestamp,
+                            url: msg.url,
+                        };
+                    })
+                );
+
+                if (expandedCount > 0) {
+                    console.log(`[Slack] Expanded ${expandedCount} threads`);
+                }
+
                 return {
                     success: true,
                     data: {
                         query: params.query,
-                        found: filtered.length,
-                        messages: filtered.map(msg => ({
-                            text: msg.text.substring(0, 500),
-                            channel: msg.channel,
-                            user: msg.user,
-                            timestamp: msg.timestamp,
-                            url: msg.url
-                        }))
+                        found: expandedMessages.length,
+                        messages: expandedMessages,
                     }
                 };
             } catch (error: any) {

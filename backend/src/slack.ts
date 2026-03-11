@@ -124,3 +124,41 @@ export async function testSlackConnection(): Promise<boolean> {
         return false;
     }
 }
+
+export async function fetchThreadReplies(
+    channel: string,
+    threadTs: string
+): Promise<string[]> {
+    const { xoxc, xoxd } = getSlackTokens();
+    if (!xoxc) return [];
+
+    try {
+        const formData = new URLSearchParams({
+            channel,
+            ts: threadTs,
+            limit: '8',
+        });
+
+        const response = await fetch('https://slack.com/api/conversations.replies', {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/x-www-form-urlencoded',
+                'Authorization': `Bearer ${xoxc}`,
+                ...(xoxd ? { 'Cookie': `d=${xoxd}` } : {}),
+            },
+            body: formData.toString(),
+        });
+
+        if (!response.ok) return [];
+        const data = await response.json() as any;
+        if (!data.ok) return [];
+
+        // Skip the root message (index 0), return reply texts only
+        return (data.messages as any[])
+            .slice(1)
+            .map((m: any) => m.text || '')
+            .filter((t: string) => t.length > 20);
+    } catch (e) {
+        return [];
+    }
+}

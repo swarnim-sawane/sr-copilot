@@ -91,6 +91,9 @@ export async function sendSRChatStreaming(
   onComponent: (component: any) => void,
   onComplete: () => void,
   onError: (error: string) => void,
+  onSources?: (sources: any[]) => void,
+  onFollowUps?: (followUps: string[]) => void,
+  onToolCount?: (count: number, sourceCount: number) => void,
   signal?: AbortSignal
 ): Promise<void> {
   console.log('[API] Sending chat with mode:', mode, 'product:', selectedProduct, 'useGroq:', useGroq);
@@ -151,6 +154,15 @@ export async function sendSRChatStreaming(
             // Handle UI components
             console.log('[API] Component received:', data.data);
             onComponent(data.data);
+          } else if (data.type === 'sources') {
+            console.log('[API] Sources received:', data.sources?.length);
+            onSources?.(data.sources ?? []);
+          } else if (data.type === 'followups') {
+            console.log('[API] Follow-ups received:', data.followUps?.length);
+            onFollowUps?.(data.followUps ?? []);
+          } else if (data.type === 'toolcount') {
+            console.log('[API] Tool count:', data.count, 'sources:', data.sourceCount);
+            onToolCount?.(data.count, data.sourceCount);
           } else if (data.type === 'done') {
             console.log('[API] Stream completed');
             onComplete();

@@ -1079,11 +1079,11 @@ app.post('/sr/:srNumber/chat', async (req, res) => {
 
     if (mode === 'deep') {
       try {
-        console.log(`[SR Chat] Starting deep mode with ${useGroq ? 'Groq' : 'Ollama'}...`); // ✅ Better log
+        console.log(`[SR Chat] Starting deep mode with ${useGroq ? 'Groq' : 'Ollama'}...`);
 
         const agent = new Agent(srData);
 
-        fullAnswer = await agent.run(
+        const agentResult = await agent.run(
           question,
           (thought: string) => {
             res.write(`data: ${JSON.stringify({
@@ -1110,6 +1110,8 @@ app.post('/sr/:srNumber/chat', async (req, res) => {
           mergedHistory
         );
 
+        fullAnswer = agentResult.answer;
+
         // Clear thoughts before streaming answer
         res.write(`data: ${JSON.stringify({ type: 'thought', content: '' })}\n\n`);
 
@@ -1122,6 +1124,30 @@ app.post('/sr/:srNumber/chat', async (req, res) => {
           })}\n\n`);
           await new Promise(r => setTimeout(r, 15));
         }
+
+        // ── Perplexity-style metadata SSE events ──────────────────────
+        // Send sources (structured from agent, zero parsing latency)
+        if (agentResult.sources.length > 0) {
+          res.write(`data: ${JSON.stringify({
+            type: 'sources',
+            sources: agentResult.sources,
+          })}\n\n`);
+        }
+
+        // Send follow-ups (deterministic from question classification)
+        if (agentResult.followUps.length > 0) {
+          res.write(`data: ${JSON.stringify({
+            type: 'followups',
+            followUps: agentResult.followUps,
+          })}\n\n`);
+        }
+
+        // Send tool count for the "Reviewed N sources" indicator
+        res.write(`data: ${JSON.stringify({
+          type: 'toolcount',
+          count: agentResult.toolsUsed,
+          sourceCount: agentResult.sources.length,
+        })}\n\n`);
 
       } catch (agentError: any) {
         console.error('[SR Chat] Agent error:', agentError);
