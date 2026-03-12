@@ -604,28 +604,43 @@ export function ChatInterface({ srNumber, srTitle, srProduct, srSeverity, messag
           })
         }
 
-        {isThinking && currentThought && (
-          <div className="flex justify-start">
-            <div className="bg-gradient-to-br from-muted/40 to-muted/60 backdrop-blur-sm border border-border/50 rounded-2xl px-4 py-3.5 max-w-[85%] shadow-sm thought-container shimmer">
-              <div className="flex items-center gap-2.5 mb-2.5">
-                <div className="relative">
-                  <Brain className="h-4 w-4 text-primary" />
-                  <div className="absolute -inset-1 bg-primary/20 rounded-full blur-sm"></div>
+        {isThinking && thoughts.length > 0 && (
+          <div className="flex justify-start w-full px-2 mb-4">
+            <div className="bg-muted/30 backdrop-blur-md border border-border/60 rounded-xl px-5 py-4 w-full max-w-2xl shadow-sm relative overflow-hidden group">
+              {/* Subtle animated scanline */}
+              <div className="absolute inset-0 bg-gradient-to-b from-transparent via-primary/5 to-transparent h-[200%] animate-[shimmer_3s_linear_infinite]" style={{ backgroundSize: '100% 50%' }} />
+              
+              <div className="relative z-10">
+                <div className="flex items-center gap-3 mb-4 border-b border-border/30 pb-3">
+                  <div className="relative flex items-center justify-center">
+                    <div className="absolute inset-0 bg-primary/20 rounded-full blur-md animate-pulse"></div>
+                    <Brain className="h-4 w-4 text-primary relative" />
+                  </div>
+                  <span className="text-xs font-bold text-foreground/80 tracking-widest uppercase flex items-center gap-2">
+                    {searchMode === 'deep' ? 'Deep Search In Progress' : 'Analyzing'}
+                    <span className="flex gap-1 ml-1">
+                      <span className="thinking-dot w-1 h-1 bg-primary/60 rounded-full"></span>
+                      <span className="thinking-dot w-1 h-1 bg-primary/60 rounded-full"></span>
+                      <span className="thinking-dot w-1 h-1 bg-primary/60 rounded-full"></span>
+                    </span>
+                  </span>
                 </div>
-                <span className="text-xs font-semibold text-foreground/90 tracking-tight">
-                  {searchMode === 'deep' ? 'Deep Search' : 'Analyzing'}
-                </span>
-                <div className="flex gap-1 ml-auto">
-                  <span className="thinking-dot w-1 h-1 bg-primary/60 rounded-full"></span>
-                  <span className="thinking-dot w-1 h-1 bg-primary/60 rounded-full"></span>
-                  <span className="thinking-dot w-1 h-1 bg-primary/60 rounded-full"></span>
+                
+                <div className="flex flex-col gap-3 pl-1">
+                  {thoughts.slice(-3).map((thought, idx, arr) => {
+                    const isLast = idx === arr.length - 1;
+                    return (
+                      <div key={`${thought}-${idx}`} className={`flex items-start gap-3 transition-all duration-500 animate-in slide-in-from-bottom-2 fade-in-0 ${isLast ? 'opacity-100' : idx === arr.length - 2 ? 'opacity-50' : 'opacity-25'}`}>
+                        <div className={`mt-0.5 ${isLast ? 'animate-pulse' : ''}`}>
+                          <ThoughtIcon text={thought} />
+                        </div>
+                        <span className={`text-[13px] leading-snug font-mono tracking-tight break-words ${isLast ? 'text-foreground font-medium' : 'text-foreground/70'}`}>
+                          {thought}
+                        </span>
+                      </div>
+                    );
+                  })}
                 </div>
-              </div>
-              <div className="flex items-start gap-2.5">
-                <ThoughtIcon text={currentThought} />
-                <span className="text-xs text-foreground/70 leading-relaxed thought-text break-words transition-opacity duration-300">
-                  {currentThought}
-                </span>
               </div>
             </div>
           </div>
@@ -642,134 +657,145 @@ export function ChatInterface({ srNumber, srTitle, srProduct, srSeverity, messag
         <div ref={messagesEndRef} />
       </div>
 
-      {/* ✅ CLEANED UP: Compact Input Area */}
-      <div className="flex-shrink-0 border-t border-border">
-        {/* ✅ SIMPLIFIED: Single row controls */}
-        <div className="px-4 py-2 bg-muted/30 flex items-center justify-between gap-3 text-xs">
-          <div className="flex items-center gap-3">
-            {/* Mode Toggle */}
-            <div className="flex gap-1">
-              <Button
-                variant={searchMode === 'quick' ? 'default' : 'ghost'}
-                size="sm"
-                onClick={() => setSearchMode('quick')}
-                className="h-7 text-xs px-3"
-              >
-                Quick
-              </Button>
-              <Button
-                variant={searchMode === 'deep' ? 'default' : 'ghost'}
-                size="sm"
-                onClick={() => setSearchMode('deep')}
-                className="h-7 text-xs px-3"
-              >
-                <Brain className="h-3 w-3 mr-1" />
-                Deep
-              </Button>
-            </div>
-
-            {/* Model Toggle */}
-            <div className="flex items-center gap-2 px-2.5 py-1 rounded-md bg-background border">
-              <span className={`text-xs font-medium transition-colors ${!useGroq ? 'text-foreground' : 'text-muted-foreground'}`}>
-                Ollama
-              </span>
-              <Switch
-                checked={useGroq}
-                onCheckedChange={setUseGroq}
-                className="scale-75"
-              />
-              <span className={`text-xs font-medium transition-colors flex items-center gap-1 ${useGroq ? 'text-foreground' : 'text-muted-foreground'}`}>
-                <Zap className="h-3 w-3" />
-                Groq
-              </span>
-            </div>
-
-            {/* Draft Response shortcut — always uses deep mode */}
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={() => handleSend('draft a response', 'deep')}
-              disabled={session.isLoading}
-              className="h-7 text-xs px-3 gap-1.5
-                         border-blue-400 dark:border-blue-600
-                         text-blue-600 dark:text-blue-400
-                         hover:bg-blue-50 dark:hover:bg-blue-900/30">
-              <PenLine className="h-3 w-3" />
-              Draft
-            </Button>
-          </div>
-
-          {/* Product Selector */}
-          <div className="flex items-center gap-2">
-            <Package className="h-3.5 w-3.5 text-muted-foreground" />
-            <Select value={selectedProduct} onValueChange={setSelectedProduct}>
-              <SelectTrigger className="h-7 w-[140px] text-xs border-0 bg-background focus:ring-1">
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value="auto">Auto-detect</SelectItem>
-                <SelectItem value="vbcs">VBCS</SelectItem>
-                <SelectItem value="jdbc">JDBC</SelectItem>
-                <SelectItem value="database">Database</SelectItem>
-                <SelectItem value="kubernetes">Kubernetes</SelectItem>
-                <SelectItem value="oci">Oracle Cloud</SelectItem>
-              </SelectContent>
-            </Select>
-          </div>
-        </div>
-
-        {/* Input */}
-        <div className="p-4">
-          <div className="flex gap-2">
+      {/* ✅ UNIFIED COMPOSE BOX: Perplexity-Style */}
+      <div className="flex-shrink-0 bg-background/95 backdrop-blur supports-[backdrop-filter]:bg-background/60 p-4 pt-2">
+        <div className="max-w-4xl mx-auto">
+          {/* Main Input Container */}
+          <div className="relative flex flex-col bg-muted/30 border border-border/60 rounded-2xl shadow-sm focus-within:ring-1 focus-within:border-primary/30 focus-within:ring-primary/20 transition-all">
+            
             <Textarea
               ref={textareaRef}
               value={input}
               onChange={(e) => setInput(e.target.value)}
               onKeyDown={handleKeyDown}
-              placeholder="Type your message..."
-              className="min-h-[60px] max-h-[200px] resize-none text-sm"
+              placeholder="Ask anything..."
+              className="min-h-[60px] max-h-[250px] resize-none !border-0 !bg-transparent !shadow-none focus-visible:!ring-0 focus-visible:!ring-offset-0 !rounded-none px-4 py-4 text-[15px] leading-relaxed"
               disabled={session.isLoading}
             />
-            {session.isLoading ? (
-              <Button
-                onClick={handleStop}
-                variant="ghost"
-                className="h-[60px] w-[60px] shrink-0 text-destructive hover:text-destructive"
-                size="icon"
-                title="Stop response"
-                tabIndex={-1}
-              >
-                <Square className="h-4 w-4 fill-current" />
-              </Button>
-            ) : (
-              <Button
-                onClick={() => handleSend()}
-                disabled={!input.trim()}
-                className="h-[60px] w-[60px] shrink-0"
-                size="icon"
-              >
-                <Send className="h-4 w-4" />
-              </Button>
+
+            {/* Bottom Toolbar Inside Input */}
+            <div className="flex items-end justify-between px-2 pb-2">
+              <div className="flex items-center flex-wrap gap-1.5">
+                
+                {/* Search Mode Toggle */}
+                <div className="flex items-center bg-background/50 border border-border/50 rounded-lg p-0.5">
+                  <Button
+                    variant={searchMode === 'quick' ? 'secondary' : 'ghost'}
+                    size="sm"
+                    onClick={() => setSearchMode('quick')}
+                    className="h-7 text-xs px-2.5 rounded-md"
+                  >
+                    Quick
+                  </Button>
+                  <Button
+                    variant={searchMode === 'deep' ? 'secondary' : 'ghost'}
+                    size="sm"
+                    onClick={() => setSearchMode('deep')}
+                    className="h-7 text-xs px-2.5 rounded-md text-blue-600 dark:text-blue-400"
+                  >
+                    <Brain className="h-3 w-3 mr-1.5" />
+                    Deep
+                  </Button>
+                </div>
+
+                {/* Model Toggle */}
+                <div className="flex items-center gap-1.5 px-2.5 h-8 bg-background/50 border border-border/50 rounded-lg">
+                  <span className={`text-[11px] font-medium transition-colors ${!useGroq ? 'text-foreground' : 'text-muted-foreground'}`}>
+                    Ollama
+                  </span>
+                  <Switch
+                    checked={useGroq}
+                    onCheckedChange={setUseGroq}
+                    className="scale-75 data-[state=checked]:bg-amber-500"
+                  />
+                  <span className={`text-[11px] font-medium transition-colors flex items-center gap-1 ${useGroq ? 'text-foreground' : 'text-muted-foreground'}`}>
+                    <Zap className="h-2.5 w-2.5 text-amber-500" />
+                    Groq
+                  </span>
+                </div>
+
+                {/* Draft Shortcut */}
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => handleSend('draft a response', 'deep')}
+                  disabled={session.isLoading}
+                  className="h-8 text-xs px-3 gap-1.5 hover:bg-muted text-muted-foreground hover:text-foreground"
+                >
+                  <PenLine className="h-3.5 w-3.5" />
+                  Draft
+                </Button>
+
+                {/* Product Selector */}
+                <div className="flex items-center">
+                  <Select value={selectedProduct} onValueChange={setSelectedProduct}>
+                    <SelectTrigger className="h-8 w-[130px] text-xs border-0 bg-transparent hover:bg-muted/50 focus:ring-0 text-muted-foreground hover:text-foreground rounded-lg">
+                      <div className="flex items-center gap-2">
+                        <Package className="h-3.5 w-3.5" />
+                        <span className="truncate">
+                          {selectedProduct === 'auto' ? 'Auto-detect' : 
+                           selectedProduct === 'vbcs' ? 'VBCS' :
+                           selectedProduct === 'jdbc' ? 'JDBC' :
+                           selectedProduct === 'database' ? 'Database' :
+                           selectedProduct === 'kubernetes' ? 'Kubernetes' : 'Oracle Cloud'}
+                        </span>
+                      </div>
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="auto">Auto-detect</SelectItem>
+                      <SelectItem value="vbcs">VBCS</SelectItem>
+                      <SelectItem value="jdbc">JDBC</SelectItem>
+                      <SelectItem value="database">Database</SelectItem>
+                      <SelectItem value="kubernetes">Kubernetes</SelectItem>
+                      <SelectItem value="oci">Oracle Cloud</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
+              </div>
+
+              {/* Action Buttons (Right) */}
+              <div className="flex items-center gap-2 pl-2">
+                {session.isLoading ? (
+                  <Button
+                    onClick={handleStop}
+                    className="h-8 w-8 rounded-full bg-foreground hover:bg-foreground/90 text-background shrink-0"
+                    size="icon"
+                    title="Stop response"
+                  >
+                    <Square className="h-3 w-3 fill-current" />
+                  </Button>
+                ) : (
+                  <Button
+                    onClick={() => handleSend()}
+                    disabled={!input.trim()}
+                    className="h-8 w-8 flex items-center justify-center rounded-full bg-foreground hover:bg-foreground/90 text-background shrink-0 transition-transform active:scale-95 disabled:opacity-30 disabled:hover:bg-foreground"
+                    size="icon"
+                  >
+                    <Send className="h-3.5 w-3.5" />
+                  </Button>
+                )}
+              </div>
+            </div>
+          </div>
+
+          {/* Minimal Footer Footer */}
+          <div className="flex items-center justify-center gap-4 mt-3 text-[11px] text-muted-foreground/70">
+            <span>AI can make mistakes. Verify important information.</span>
+            {session.messages.length > 0 && (
+              <>
+                <span>•</span>
+                <button
+                  onClick={() => {
+                    localStorage.removeItem(`sr_chat_${srNumber}`);
+                    clearSession(srNumber);
+                  }}
+                  className="hover:text-destructive transition-colors"
+                >
+                  Clear Chat
+                </button>
+              </>
             )}
           </div>
-          
-          {/* ✅ CLEANED UP: Minimal footer */}
-          {session.messages.length > 0 && (
-            <div className="flex items-center gap-2 mt-2 text-xs text-muted-foreground">
-              <span>{session.messages.length} messages</span>
-              <span>•</span>
-              <button
-                onClick={() => {
-                  localStorage.removeItem(`sr_chat_${srNumber}`);
-                  clearSession(srNumber);
-                }}
-                className="hover:text-destructive transition-colors flex items-center gap-1"
-              >
-                <Trash2 className="h-3 w-3" />
-                Clear
-              </button>
-            </div>
-          )}
         </div>
       </div>
 
@@ -832,45 +858,6 @@ function ThoughtIcon({ text }: { text: string }) {
   return <Brain className={cls} />;
 }
 
-// ── Inline citation chip helper ──────────────────────────────────────────────
-function CitedText({ text, sources }: { text: string; sources: Array<{ n: number; url: string; title: string; domain: string; type: string }> }) {
-  if (!sources?.length) return <>{text}</>;
-  const parts = text.split(/(\[\[?SOURCE\s*\d+\]\]?|\[\d+\])/i);
-  return (
-    <>
-      {parts.map((part, i) => {
-        const m = part.match(/\[\[?SOURCE\s*(\d+)\]\]?|\[(\d+)\]/i);
-        if (m) {
-          const n = parseInt(m[1] || m[2]);
-          const src = sources.find(s => s.n === n);
-          if (src && src.url) return (
-            <a key={i} href={src.url} target="_blank" rel="noopener noreferrer"
-              title={src.title}
-              className="inline-flex items-center justify-center
-                         w-[18px] h-[18px] rounded text-[10px] font-semibold
-                         bg-primary/10 text-primary border border-primary/20
-                         hover:bg-primary/20 mx-0.5 no-underline
-                         align-super leading-none transition-colors">
-              {n}
-            </a>
-          );
-          // No URL — render as plain badge
-          return (
-            <span key={i}
-              title={src?.title || `Source ${n}`}
-              className="inline-flex items-center justify-center
-                         w-[18px] h-[18px] rounded text-[10px] font-semibold
-                         bg-muted text-muted-foreground border border-border
-                         mx-0.5 align-super leading-none">
-              {n}
-            </span>
-          );
-        }
-        return <span key={i}>{part}</span>;
-      })}
-    </>
-  );
-}
 
 // ── Sources panel ─────────────────────────────────────────────────────────────
 function SourcesPanel({ sources, toolCount, sourceCount }: {
@@ -1000,7 +987,7 @@ interface MessageBubbleProps {
   isStreaming?: boolean;
 }
 
-function MessageBubble({ message, onCopy, copiedId, srNumber, useGroq, meta, onFollowUp, isStreaming }: MessageBubbleProps) {
+function MessageBubble({ message, onCopy, copiedId, srNumber, useGroq, meta, onFollowUp }: MessageBubbleProps) {
   const isUser = message.role === 'user';
   const isCopied = copiedId === message.id;
   const isComponent = (message as any).type === 'component';
@@ -1040,45 +1027,29 @@ function MessageBubble({ message, onCopy, copiedId, srNumber, useGroq, meta, onF
     }
   }
 
-  // Strip any raw HTML anchors and Sources block from content (safety net)
-  const cleanContent = !isUser
+  let cleanContent = !isUser
     ? message.content
         .replace(/<a[^>]*><\/a>/g, '')
         .replace(/\n\n---\n\*\*Sources:\*\*[\s\S]*$/, '')
         .trim()
     : message.content;
 
-  // Custom p renderer — applies CitedText for inline citations
+  if (!isUser) {
+    // Replace [SOURCE X] or [[SOURCE X]](href) with clean citation links.
+    // The (?:\([^)]+\))? part ensures we consume any trailing URL the backend might have added,
+    // thereby preventing literal `(#source-5)` or `(https://...)` from bleeding into the UI text.
+    cleanContent = cleanContent.replace(/\[\[?SOURCE\s*(\d+)\]\]?(?:\([^)]+\))?/gi, '[cite_$1](#cite-$1)');
+  }
+
+  // Basic renderers for paragraphs and lists
   const pRenderer = ({ children, ...props }: any) => (
-    <p className="text-sm mb-2 last:mb-0 break-words" {...props}>
-      {Array.isArray(children)
-        ? children.map((child: any, idx: number) =>
-            typeof child === 'string'
-              ? <CitedText key={idx} text={child} sources={sources} />
-              : child
-          )
-        : typeof children === 'string'
-          ? <CitedText text={children} sources={sources} />
-          : children
-      }
-    </p>
+    <p className="text-[15px] leading-relaxed mb-3 last:mb-0 break-words text-foreground/95" {...props}>{children}</p>
   );
 
-  // Custom li renderer — same inline citation support
   const liRenderer = ({ children, ...props }: any) => (
-    <li className="text-sm break-words" {...props}>
-      {Array.isArray(children)
-        ? children.map((child: any, idx: number) =>
-            typeof child === 'string'
-              ? <CitedText key={idx} text={child} sources={sources} />
-              : child
-          )
-        : typeof children === 'string'
-          ? <CitedText text={children} sources={sources} />
-          : children
-      }
-    </li>
+    <li className="text-[15px] leading-relaxed mb-1 break-words text-foreground/95" {...props}>{children}</li>
   );
+
 
   return (
     <div className={`flex ${isUser ? 'justify-end' : 'justify-start'} group`}>
@@ -1091,7 +1062,7 @@ function MessageBubble({ message, onCopy, copiedId, srNumber, useGroq, meta, onF
           }`}
         >
           {isUser ? (
-            <p className="text-sm whitespace-pre-wrap break-words">{message.content}</p>
+            <p className="text-sm whitespace-pre-wrap break-words">{cleanContent}</p>
           ) : (
             <div className="prose prose-sm dark:prose-invert max-w-none break-words">
               <ReactMarkdown
@@ -1134,17 +1105,44 @@ function MessageBubble({ message, onCopy, copiedId, srNumber, useGroq, meta, onF
                   h3: ({ children, ...props }) => (
                     <h3 className="text-sm font-medium mb-1 break-words" {...props}>{children}</h3>
                   ),
-                  a: ({ children, href, ...props }) => (
-                    <a
-                      href={href}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="text-primary hover:underline break-all"
-                      {...props}
-                    >
-                      {children}
-                    </a>
-                  ),
+                  a: ({ children, href, ...props }) => {
+                    if (href?.startsWith('#cite-')) {
+                      const n = parseInt(href.split('-')[1]);
+                      const src = sources?.find((s: any) => s.n === n);
+                      if (!src) return <span className="text-muted-foreground mx-0.5">[{n}]</span>;
+
+                      const display = src.domain ? src.domain.replace(/^www\./i, '') : String(n);
+                      const isNumber = display === String(n);
+
+                      return (
+                        <a
+                          href={src.url || '#'}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          title={src.title || src.domain}
+                          className={`inline-flex items-center justify-center font-medium
+                                     bg-[#e8e8e6] dark:bg-[#202222] text-[#3e3e3c] dark:text-[#c4c4c4]
+                                     hover:bg-[#d8d8d6] dark:hover:bg-[#303232]
+                                     no-underline transition-colors align-baseline
+                                     ${isNumber ? 'w-4 h-4 rounded-full text-[10px] mx-0.5' : 'px-1.5 py-[1px] rounded-md text-[10px] mx-1'}`}
+                          {...props}
+                        >
+                          {display}
+                        </a>
+                      );
+                    }
+                    return (
+                      <a
+                        href={href}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="text-primary hover:underline break-all"
+                        {...props}
+                      >
+                        {children}
+                      </a>
+                    );
+                  },
                   pre: ({ children, ...props }) => (
                     <pre className="overflow-x-auto max-w-full" {...props}>{children}</pre>
                   ),

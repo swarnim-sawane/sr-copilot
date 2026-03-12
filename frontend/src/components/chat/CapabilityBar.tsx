@@ -1,29 +1,8 @@
-import { Cpu, Database, Wifi, WifiOff, RefreshCw } from 'lucide-react';
+import { WifiOff, RefreshCw } from 'lucide-react';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { Button } from '@/components/ui/button';
 import { useCapabilities } from '@/hooks/useCapabilities';
 import { cn } from '@/lib/utils';
-
-function Indicator({ ok, label, tooltip }: { ok: boolean; label: string; tooltip: string }) {
-  return (
-    <Tooltip>
-      <TooltipTrigger asChild>
-        <span className={cn(
-          'flex items-center gap-1 text-xs px-1.5 py-0.5 rounded',
-          ok
-            ? 'text-green-700 dark:text-green-400 bg-green-50 dark:bg-green-950/40'
-            : 'text-red-600 dark:text-red-400 bg-red-50 dark:bg-red-950/40'
-        )}>
-          {ok
-            ? <Wifi className="h-3 w-3" />
-            : <WifiOff className="h-3 w-3" />}
-          {label}
-        </span>
-      </TooltipTrigger>
-      <TooltipContent side="bottom">{tooltip}</TooltipContent>
-    </Tooltip>
-  );
-}
 
 interface CapabilityBarProps {
   className?: string;
@@ -41,49 +20,41 @@ export function CapabilityBar({ className }: CapabilityBarProps) {
 
   return (
     <div className={cn(
-      'flex items-center gap-2 px-3 py-1.5 border-b text-xs',
-      'bg-amber-50/60 dark:bg-amber-950/20 border-amber-200 dark:border-amber-800/40',
+      'flex items-center flex-wrap gap-x-3 gap-y-1 px-4 py-2 border-b border-border/40 bg-background/30 text-[11px]',
       className
     )}>
-      <span className="text-amber-700 dark:text-amber-400 font-medium">Services:</span>
+      <span className="text-muted-foreground flex items-center gap-1.5 font-medium tracking-wide uppercase">
+        <WifiOff className="h-3 w-3 text-destructive/70" />
+        Offline
+      </span>
 
-      {!caps.groq && (
-        <Indicator
-          ok={false}
-          label="Groq"
-          tooltip="Groq API unreachable — VPN active? LLM will use Ollama."
-        />
-      )}
-      {caps.groq && (
-        <Indicator ok label="Groq" tooltip="Groq API available" />
-      )}
+      <div className="flex items-center gap-2.5 font-medium">
+        {!caps.groq && (
+          <Tooltip>
+            <TooltipTrigger><span className="text-destructive/80 hover:text-destructive transition-colors cursor-help decoration-dotted underline-offset-2 underline">Groq LLM</span></TooltipTrigger>
+            <TooltipContent side="bottom">Groq API unreachable. Agent will fallback to local Ollama.</TooltipContent>
+          </Tooltip>
+        )}
+        
+        {!caps.ollama && (
+          <Tooltip>
+            <TooltipTrigger><span className="text-destructive/80 hover:text-destructive transition-colors cursor-help decoration-dotted underline-offset-2 underline">Ollama</span></TooltipTrigger>
+            <TooltipContent side="bottom">Ollama not running locally. Agent will fallback to Groq.</TooltipContent>
+          </Tooltip>
+        )}
 
-      {!caps.ollama && (
-        <Indicator
-          ok={false}
-          label="Ollama"
-          tooltip="Ollama not running locally. Start Ollama or disable VPN to use Groq."
-        />
-      )}
-
-      {!caps.bugdb && (
-        <Indicator
-          ok={false}
-          label="BugDB"
-          tooltip="BugDB unreachable — connect VPN for live bug data. Cached bugs still available."
-        />
-      )}
-
-      {!caps.groq && !caps.ollama && (
-        <span className="text-red-600 dark:text-red-400 font-medium ml-1">
-          No LLM available — chat disabled
-        </span>
-      )}
+        {!caps.bugdb && (
+          <Tooltip>
+            <TooltipTrigger><span className="text-amber-500/80 hover:text-amber-400 transition-colors cursor-help decoration-dotted underline-offset-2 underline">BugDB</span></TooltipTrigger>
+            <TooltipContent side="bottom">BugDB unreachable. Connect VPN for live telemetry (cached data still works).</TooltipContent>
+          </Tooltip>
+        )}
+      </div>
 
       <Button
         variant="ghost"
-        size="sm"
-        className="ml-auto h-5 w-5 p-0 text-muted-foreground hover:text-foreground"
+        size="icon"
+        className="ml-auto h-5 w-5 text-muted-foreground/60 hover:text-foreground hover:bg-muted"
         onClick={refresh}
         title="Re-check services"
       >

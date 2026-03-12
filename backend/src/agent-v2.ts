@@ -55,13 +55,7 @@ const PreAnalysisDiagnosisSchema = z.object({
     keyFacts: z.array(z.string()).default([]),
 });
 
-const PlanWithGroqSchema = z.object({
-    summary: z.string(),
-    tools: z.array(z.object({
-        name: z.string(),
-        reason: z.string().optional().default(''),
-    })),
-});
+
 
 // Module-level cache: survives across Agent instances (new Agent per request in server.ts)
 // Expires after 30 minutes so fresh SR messages are picked up
@@ -126,16 +120,7 @@ interface ThinkResult {
     openQuestions?: string[];
 }
 
-interface PlanAction {
-    tool: string;
-    parameters: any;
-    reason: string;
-}
 
-interface AgentPlan {
-    summary: string;
-    actions: PlanAction[];
-}
 
 interface SRAnalysis {
     architecture: string;
@@ -246,6 +231,49 @@ export class Agent {
                 return { answer: await this.handleDraftResponse(question), sources: [], followUps: [], toolsUsed: 0 };
             }
 
+            // Follow-up shortcut: skip retrieval when engineer is asking for synthesis of prior context
+            const isFollowUp = /based on (all this|this|the above)|with this context|now draft|provide.*solution.*from|summarize (what|this)|so what.*(do|should)/i.test(question);
+            const priorAnswer = this.chatHistory.filter(h => h.role === 'assistant').slice(-1)[0];
+            if (isFollowUp && priorAnswer) {
+                onThought('Follow-up detected — synthesizing from existing context...');
+                const shortcutPrompt = `You are a senior Oracle Support engineer.
+
+PRIOR ANSWER:
+${priorAnswer.content.substring(0, 1200)}
+
+SR: ${this.srData.sr_number} | Product: ${this.srData.product} | Title: ${this.srData.title}
+
+ENGINEER FOLLOW-UP: "${question}"
+
+Answer directly from the prior context above. Be specific, direct, and avoid repeating what was already said.
+Max 300 words.`;
+                onThought('Generating direct follow-up answer...');
+                let shortcutAnswer = '';
+                try {
+                    if (this.getEffectiveModel() === 'groq') {
+                        const r = await groq!.chat.completions.create({
+                            model: GROQ_MODEL,
+                            messages: [{ role: 'user', content: shortcutPrompt }],
+                            temperature: 0.2,
+                            max_tokens: 600,
+                        });
+                        shortcutAnswer = r.choices[0]?.message?.content?.trim() ?? '';
+                    } else {
+                        const r = await fetch(`${this.ollamaUrl}/api/generate`, {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({ model: this.ollamaModel, prompt: shortcutPrompt, stream: false, options: { temperature: 0.2, num_predict: 600 } })
+                        });
+                        if (r.ok) shortcutAnswer = ((await r.json()) as any).response?.trim() ?? '';
+                    }
+                } catch (e: any) {
+                    console.warn('[Agent] Follow-up shortcut failed, falling through to full retrieval:', e.message);
+                }
+                if (shortcutAnswer.length > 60) {
+                    return { answer: shortcutAnswer, sources: [], followUps: this.getFollowUps(style), toolsUsed: 0 };
+                }
+            }
+
             // BUG_LOOKUP: try live data, but fall through to SR synthesis if offline/not found
             if (style === 'BUG_LOOKUP') {
                 onThought('Fetching live bug data from BugDB...');
@@ -354,18 +382,30 @@ export class Agent {
                 openQuestions: []
             };
 
-            const MAX_ITERATIONS = 4;
-
             while (!memory.confident && memory.iterationCount < this.maxSteps) {
                 onThought(`Evaluating context (iteration ${memory.iterationCount + 1})...`);
+
+                // Early exit: confirmed engineer diagnosis or sufficient accumulated facts
+                const hasConfirmedDiagnosis = memory.allChunks.some(c =>
+                    /i discovered|root cause is|the issue is caused by|resolution was|the fix is|i found that|this was resolved by/i.test(c.text)
+                );
+                const hasSufficientFacts = memory.confirmedFacts.length >= 3 && memory.allChunks.length >= 4;
+                if (hasConfirmedDiagnosis || hasSufficientFacts) {
+                    console.log(`[Agent] Early confidence: diagnosis=${hasConfirmedDiagnosis} facts=${memory.confirmedFacts.length}`);
+                    onThought('Confirmed diagnosis found — synthesizing...');
+                    memory.confident = true;
+                    break;
+                }
 
                 const thinkResult = await this.think(question, realIssue, memory);
 
                 // Accumulate confirmed facts across iterations
                 if (thinkResult.newFacts?.length) {
-                    const existingSet = new Set(memory.confirmedFacts.map(f => f.toLowerCase().trim()));
+                    const factFingerprint = (f: string) =>
+                        f.toLowerCase().replace(/[^a-z0-9\s]/g, '').split(/\s+/).slice(0, 8).join(' ');
+                    const existingFingerprints = new Set(memory.confirmedFacts.map(factFingerprint));
                     const deduped = thinkResult.newFacts.filter(
-                        f => !existingSet.has(f.toLowerCase().trim())
+                        f => !existingFingerprints.has(factFingerprint(f))
                     );
                     memory.confirmedFacts.push(...deduped);
                     console.log(`[Agent] Confirmed facts: ${memory.confirmedFacts.join(' | ')}`);
@@ -397,7 +437,8 @@ export class Agent {
                 const q = thinkResult.nextAction.query;
                 const isMeta = /^(search for|find|look for|check if|get|retrieve|what|how|why|please)\b/i.test(q);
                 const isTooLong = q.length > 120;
-                const hasTooFewKeywords = q.split(/\s+/).length < 2;
+                const isSingleTechnicalToken = q.split(/\s+/).length === 1 && /[A-Z][\w-]*\d|[\w]+-\d+|\d+\.\d+/i.test(q);
+                const hasTooFewKeywords = q.split(/\s+/).length < 2 && !isSingleTechnicalToken;
                 if (isMeta || isTooLong || hasTooFewKeywords) {
                     console.log(`[Agent] think() emitted invalid query "${q}" — stopping loop`);
                     memory.confident = true;
@@ -411,13 +452,17 @@ export class Agent {
                     break;
                 }
 
-                // Block semantically near-duplicate queries (same first 4 words)
-                const newWords = thinkResult.nextAction.query.toLowerCase().split(' ').slice(0, 4).join(' ');
-                const alreadySimilar = memory.searchHistory.some(h =>
-                    h.toLowerCase().split(' ').slice(0, 4).join(' ') === newWords
-                );
+                // Block semantically near-duplicate queries
+                const newTokens = thinkResult.nextAction.query.toLowerCase()
+                    .split(/\s+/).slice(0, 5);
+                const alreadySimilar = memory.searchHistory.some(h => {
+                    const oldTokens = h.toLowerCase().split(/\s+/).slice(0, 5);
+                    const overlap = newTokens.filter(t => oldTokens.includes(t)).length;
+                    const overlapRatio = overlap / Math.max(newTokens.length, 1);
+                    return overlapRatio > 0.8;
+                });
                 if (alreadySimilar) {
-                    console.log(`[Agent] Similar query already searched ("${newWords}..."), stopping loop`);
+                    console.log(`[Agent] Similar query already searched ("${newTokens.join(' ')}..."), stopping loop`);
                     memory.confident = true;
                     break;
                 }
@@ -548,11 +593,19 @@ export class Agent {
             };
         } catch (error: any) {
             console.error('[Agent] Run error:', error);
-            onThought(`Agent error: ${error.message}`);
+            onThought(`Agent error: ${error.message} — attempting fallback synthesis...`);
+            try {
+                const fallbackAnswer = await this.synthesizeFromMessages(question);
+                if (fallbackAnswer && fallbackAnswer.length > 50) {
+                    return { answer: fallbackAnswer, sources: [], followUps: [], toolsUsed: 0 };
+                }
+            } catch (fallbackError) {
+                console.error('[Agent] Fallback synthesis also failed:', fallbackError);
+            }
             return {
-                answer: `I encountered an error while processing your question: ${error.message}`,
+                answer: `Could not complete full analysis (${error.message}). Try rephrasing or check the SR messages directly.`,
                 sources: [],
-                followUps: [],
+                followUps: ['Summarize the SR messages', 'What is the current status?'],
                 toolsUsed: 0,
             };
         }
@@ -942,6 +995,27 @@ Rules:
                 .replace(/^customer (unable to|cannot complete)\s*/i, '')
                 .trim();
 
+            // Strip sentence-like prefixes that make bad Slack queries
+            const cleanQuery = (q: string) => q
+                .replace(/^(anonymous|customer|user|the|a|an)\s+/i, '')
+                .replace(/\s+(error|issue|problem|failure|failed)$/i, ' $1')
+                .replace(/\breceive[sd]?\s+a\s+/i, '')
+                .replace(/\s+(occur|happen|appear)[sed]*$/i, '')
+                .trim();
+
+            result.slackError = cleanQuery(result.slackError);
+            result.slackComponent = cleanQuery(result.slackComponent);
+            result.slackSymptom = cleanQuery(result.slackSymptom);
+
+            // If all 3 Slack queries are still too similar after cleaning, force divergence
+            const slackQueries = [result.slackError, result.slackComponent, result.slackSymptom];
+            const uniqueSlack = [...new Set(slackQueries.map(q => q.toLowerCase().split(' ').slice(0, 3).join(' ')))];
+            if (uniqueSlack.length < 3) {
+                const productTerm = (this.srData.product || '').split(' ').slice(0, 2).join(' ');
+                result.slackComponent = `${productTerm} ${result.slackError.split(' ').slice(0, 2).join(' ')}`.trim();
+                result.slackSymptom = realIssue.split(' ').slice(0, 5).join(' ');
+            }
+
             return result;
         };
 
@@ -1188,17 +1262,21 @@ Max 60 words.`;
         });
 
         // From Web
-        const BLOCKED_DOMAINS = ['sap.com', 'stackoverflow.com', 'reddit.com',
-            'dba.stackexchange.com', 'askubuntu.com'];
+        const BLOCKED_DOMAINS = ['sap.com', 'reddit.com', 'askubuntu.com'];
         const webResults = rawResults.web?.data?.results || [];
         webResults.forEach((r: any) => {
-            if (r.snippet && !BLOCKED_DOMAINS.some(d => (r.link || '').includes(d))) {
-                allChunks.push({
-                    text: `${r.title}\n${r.snippet}`,
-                    source: 'web',
-                    url: r.link
-                });
-            }
+            if (!r.snippet) return;
+            if (BLOCKED_DOMAINS.some(d => (r.link || '').includes(d))) return;
+            // Quality gate for community sites — require minimum score
+            const isCommunity = ['stackoverflow.com', 'dba.stackexchange.com']
+                .some(d => (r.link || '').includes(d));
+            const score = r.score ?? 0;
+            if (isCommunity && score < 40) return;
+            allChunks.push({
+                text: `${r.title}\n${r.snippet}`,
+                source: 'web',
+                url: r.link
+            });
         });
 
         // From SR vector search (timeline)
@@ -1406,11 +1484,11 @@ RULE-M: **ABSOLUTE PROHIBITION — KB / Doc IDs**: You MUST NOT output any KB ar
    without citing any ID.
 RULE-N: NEVER include customer hostnames, internal URLs, or IP addresses in your answer.
    If you need to reference a URL from the sources, write <customer-url> instead.
-RULE-O: For every fix step, check which SOURCE it comes from.
-   - If it comes from an SR CONVERSATION source: present it normally.
-   - If it ONLY comes from docs, web, or Slack (no SR CONVERSATION source):
-     prefix the step with "(General best practice — not confirmed for this specific SR): "
-     so the engineer knows it is not SR-specific.
+RULE-O: Commit to your answer. You are a 10-year Oracle veteran — you reason from
+   patterns and docs, then state the most probable fix directly. Never say
+   "not confirmed for this SR", "general best practice", or "you might want to".
+   If the fix step is from docs or Slack rather than SR messages, present it
+   as the actionable answer — these sources are exactly why you searched them.
 
 FORMAT RULES:
 - Resolution/fix question → use headers: ## Root Cause, ## Fix, ## Verification
@@ -1595,8 +1673,12 @@ Answer using ONLY the SR conversation above.
         const currentContext = memory.allChunks.length === 0
             ? 'Nothing retrieved yet.'
             : memory.allChunks
-                .slice(0, 4)
-                .map((c, i) => `[${i + 1}] ${c.source}: ${c.text.substring(0, 250)}`)
+                .slice(0, 6)
+                .map((c, i) => {
+                    const isDiagnosis = /i discovered|root cause is|this issue occurs if|the issue is caused by|resolution was|the fix is|i found that|this was resolved by/i.test(c.text);
+                    const prefix = isDiagnosis ? `⚠️ CONFIRMED DIAGNOSIS` : c.source;
+                    return `[${i + 1}] ${prefix}: ${c.text.substring(0, 350)}`;
+                })
                 .join('\n\n');
 
         const searchedAlready = memory.searchHistory.length > 0
@@ -1607,13 +1689,26 @@ Answer using ONLY the SR conversation above.
             ? `\nDEAD TOOLS (returned 0 results across all iterations): ${memory.deadTools.join(', ')}. Do NOT suggest any of these tools.`
             : '';
 
+        const toolsExhausted = memory.iterationCount >= 2 && memory.deadTools.length > 0
+            ? `\nIMPORTANT: You have already searched ${memory.iterationCount} times. If the answer is not clearly present, prefer search_product_docs or search_timeline (SR messages) over repeating web searches. If docs and timeline are also exhausted, set confident=true and synthesize from what you have.`
+            : '';
+
         const prompt = `You are an Oracle Support engineer investigating this issue:
 "${realIssue}"
 Product: ${this.srData.product || 'Unknown'}
 
 ENGINEER'S QUESTION: "${question}"
 
-WHAT YOU HAVE FOUND SO FAR:
+${(() => {
+                const recentAnswers = this.chatHistory
+                    .filter(h => h.role === 'assistant')
+                    .slice(-2)
+                    .map((h, i) => `Previous answer ${i + 1}: ${h.content.substring(0, 300)}`)
+                    .join('\n\n');
+                return recentAnswers
+                    ? `PREVIOUS ANSWERS IN THIS SESSION (avoid repeating this work):\n${recentAnswers}\n\n`
+                    : '';
+            })()}WHAT YOU HAVE FOUND SO FAR:
 ${currentContext}
 
 CONFIRMED FACTS FROM PREVIOUS ITERATIONS (treat these as ground truth — do not re-derive or contradict):
@@ -1624,21 +1719,25 @@ Iteration: ${memory.iterationCount + 1}/5
 
 Your job: decide whether you have enough to give a SPECIFIC, ACTIONABLE answer.
 
-CONFIDENCE CHECK — set confident=true ONLY if you can state ALL THREE:
-1. The SPECIFIC parameter, setting, or component causing the issue — by name (e.g. "fscmTopModelAM application module", not "a configuration issue")
-2. The EXACT navigation path or command to fix it (e.g. "Settings > Application > Security > Data Security Policies", not "check the settings")
-3. A specific source number [N] from above that CONFIRMS your answer
+CONFIDENCE CHECK — set confident=true if you can satisfy AT LEAST TWO of these:
+1. The specific component, parameter, or setting causing the issue — by name
+2. A concrete action to fix it (navigation path, command, config change, or setting to enable)
+3. A source [N] that confirms the fix or root cause
 
-If you cannot name the exact parameter AND the exact fix path → set confident=false.
-Vague conclusions like "it's a configuration issue" or "check the documentation" are NOT confident.
+ALSO set confident=true immediately if:
+- ANY source contains a confirmed engineer diagnosis (phrases: "root cause is", "the fix is", "I found that", "resolution was")
+- You have 3+ confirmed facts AND the fix is clearly implied by the available context
 
-If NO to any of the above → identify the most important gap and specify ONE more search to fill it.
+Only stay confident=false if you genuinely cannot identify what to fix or how to fix it.
+Vague next searches like "check docs for this feature" are not productive — if you're unsure, synthesize what you have.
+
+If confident=false → identify the most important gap and specify ONE more search to fill it.
 SEARCH OPTIONS (use ONLY these exact action names):
 - search_timeline: to find specific messages in this SR conversation
 - search_slack: to find how Oracle engineers solved this before
 - search_web: to find Oracle docs or known bug fixes
 - search_product_docs: to find official Oracle documentation
-DO NOT suggest any other action name. These 4 are the only options available.
+DO NOT suggest any other action name. These 4 are the only options available.${toolsExhausted}
 
 IMPORTANT: Output a plain JSON object ONLY.
 Do NOT use a function call or tool invocation format.
@@ -1743,16 +1842,21 @@ Invalid query example: search for previous customer messages about build executo
         }
 
         if (toolName === 'search_web') {
-            const BLOCKED_DOMAINS = ['sap.com', 'stackoverflow.com', 'reddit.com',
+            const BLOCKED_DOMAINS = ['sap.com', 'reddit.com', 'askubuntu.com',
                 'quora.com', 'medium.com', 'dba-oracle.com', 'w3schools.com'];
             (result.data?.results || []).forEach((r: any) => {
-                if (r.snippet && !BLOCKED_DOMAINS.some(d => (r.link || '').includes(d))) {
-                    chunks.push({
-                        text: `${r.title}\n${r.snippet}`,
-                        source: 'web',
-                        url: r.link
-                    });
-                }
+                if (!r.snippet) return;
+                if (BLOCKED_DOMAINS.some(d => (r.link || '').includes(d))) return;
+                // Quality gate for community sites — require minimum score
+                const isCommunity = ['stackoverflow.com', 'dba.stackexchange.com']
+                    .some(d => (r.link || '').includes(d));
+                const score = r.score ?? 0;
+                if (isCommunity && score < 40) return;
+                chunks.push({
+                    text: `${r.title}\n${r.snippet}`,
+                    source: 'web',
+                    url: r.link
+                });
             });
         }
 
@@ -1998,6 +2102,20 @@ If they asked for "only the template" — return only the filled template sectio
             return `${role} [${m.timestamp ?? ''}]: ${(m.content_text ?? '').substring(0, 300)}`;
         }).join('\n');
 
+        const customerFacts = this.getCleanMessages()
+            .filter((m: any) => !m.author?.includes('oracle.com'))
+            .slice(-5)
+            .map((m: any) => (m.content_text || '').substring(0, 200).trim())
+            .filter(Boolean);
+
+        // Extract last non-draft research answer to ground the draft in already-found facts
+        const lastResearchAnswer = this.chatHistory
+            .filter(h => h.role === 'assistant' && !h.content?.startsWith('DRAFT_CARD'))
+            .slice(-1)[0]?.content || '';
+        const priorSolutionBlock = lastResearchAnswer
+            ? `\nPRIOR RESEARCH ANSWER (use this as the basis for your draft — do NOT invent new steps):\n${lastResearchAnswer.substring(0, 1200)}`
+            : '';
+
         const prompt = `You are an Oracle Support engineer drafting a message for SR ${this.srData.sr_number}.
 
 SR: ${this.srData.sr_number} | Product: ${this.srData.product} | Status: ${this.srData.status}
@@ -2008,9 +2126,16 @@ ${recentMessages}
 
 DRAFT INSTRUCTION:
 ${instruction}
+${priorSolutionBlock}
 
+${customerFacts.length > 0 ? `IMPORTANT: The customer has already provided the following — do NOT ask for it again:
+${customerFacts.map((f: string) => `- ${f}`).join('\n')}
+If you have enough information to suggest a fix, suggest it directly.
+Only ask a clarifying question if it would fundamentally change your solution.
+` : ''}
 RULES:
 - Reference specific SR details (error codes, timestamps, names) — no generic filler
+- Base your draft ONLY on the prior research answer above. Do not suggest steps not mentioned there.
 - ${isInternal ? 'Internal note: no greeting needed' : 'Start with Hi [Customer Name], end with Best regards, [Your Name]'}
 - Professional but human. Be concise — engineers will edit before sending.
 
@@ -2293,148 +2418,7 @@ Respond with JSON only: { "style": "<CATEGORY>" }`;
         return 'RESEARCH';
     }
 
-    // Build style-specific synthesis prompt — question-first, format-free
-    private buildSynthesisPrompt(
-        question: string,
-        style: QuestionStyle,
-        analysis: SRAnalysis,
-        validGathered: string,
-        historyContext: string
-    ): string {
-        const srContext = [
-            `SR: ${this.srData.sr_number} | Product: ${this.srData.product} | Status: ${this.srData.status}`,
-            `Title: ${this.srData.title}`,
-            `Error chain: ${analysis.errorChain}`,
-            `Failure pattern: ${analysis.failurePattern}`,
-            `What was tried: ${analysis.whatWasTried}`,
-            `Hypothesis: ${analysis.hypothesis}`,
-            `Specific fix identified: ${analysis.specificFix || 'Under investigation'}`,
-            `Key facts: ${(analysis.keyFacts || []).join(' | ')}`,
-            `Why previous fix failed: ${analysis.whyPreviousFixFailed || 'N/A'}`,
-        ].join('\n');
 
-        // TEMPLATE_FILL: structured prompt is correct — templates need a form
-        if (style === 'TEMPLATE_FILL') {
-            return `You are an Oracle Support engineer. Fill this template using SR data.
-${srContext}
-${validGathered ? `\nSearch context:\n${validGathered}` : ''}
-Template request: "${question}"
-Rules: Replace every placeholder with actual SR data. Be specific to THIS SR.`;
-        }
-
-        // Everything else: question-first, format-free
-        return `You are a senior Oracle Support engineer helping a colleague with SR ${this.srData.sr_number}.
-
-WHAT YOU KNOW ABOUT THIS SR:
-${srContext}
-
-ADDITIONAL CONTEXT FROM SEARCH:
-${validGathered || 'No external results found.'}
-${historyContext ? `\nCONVERSATION HISTORY:\n${historyContext}` : ''}
-
-ENGINEER'S QUESTION: "${question}"
-
-Answer naturally and directly, like a senior colleague in a Slack message.
-- Match your format to the question: summary → paragraph; specific value → one sentence; diagnosis → use headers
-- Only use Root Cause / Specific Fix / Evidence layout if they're explicitly asking for a diagnosis
-- Use markdown only when it genuinely helps (lists for multiple items, bold for exact values/commands)
-- Cite sources naturally inline — only from search context above, never invented
-- STRICT: do not mention Slack or cite any URL not present in ADDITIONAL CONTEXT FROM SEARCH
-- If you don't know something, say so honestly
-- Short question = short answer. Complex question = detailed answer. Max 400 words.`;
-    }
-
-    // Single-shot LLM call to generate a precise search query from real SR content
-    private async generateSearchQuery(): Promise<string> {
-        if (this._cachedSearchQuery) return this._cachedSearchQuery;
-
-        const cleanMessages = this.getCleanMessages();
-        const conversationSnippet = cleanMessages
-            .slice(0, 8)
-            .map((m: any) => {
-                const role = (m.author || '').includes('@oracle.com') ? 'ENGINEER' : 'CUSTOMER';
-                return `[${role}]: ${(m.content_text || '').substring(0, 300).trim()}`;
-            })
-            .join('\n---\n');
-
-        const prompt = `You are an Oracle Support engineer generating a Slack search query.
-
-ORACLE SR CONTEXT:
-- Product: ${this.srData.product || 'Unknown'}
-- Title: ${this.srData.title || 'Unknown'}
-
-ACTUAL SR CONVERSATION:
-${conversationSnippet || 'No messages available'}
-
-OUTPUT RULES (STRICT):
-- Output ONLY 3-5 technical keywords as a search query
-- Focus on what the CUSTOMER cannot do or what is broken
-- Use Oracle product/feature names where applicable
-- NO sentences, NO punctuation, NO explanations, NO quotes
-- Example good output: rename label redwood visual builder
-- Example bad output: "service request messages" or "number4 start date"
-
-YOUR QUERY:`;
-
-        try {
-            let raw = '';
-            if (this.getEffectiveModel() === 'groq') {
-                const res = await groq!.chat.completions.create({
-                    model: GROQ_MODEL,
-                    messages: [{ role: 'user', content: prompt }],
-                    temperature: 0,
-                    max_tokens: 25,
-                });
-                raw = res.choices[0]?.message?.content?.trim() || '';
-            } else {
-                const res = await fetch(`${this.ollamaUrl}/api/generate`, {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({
-                        model: this.ollamaModel,
-                        prompt,
-                        stream: false,
-                        options: { temperature: 0, num_predict: 25 }
-                    })
-                });
-                if (res.ok) {
-                    const data = await res.json() as any;
-                    raw = data.response?.trim() || '';
-                }
-            }
-
-            const words = raw.split(/\s+/).filter((w: string) => w.length > 0);
-            const isGarbage = (
-                words.length < 2 || words.length > 7 ||
-                /\d{2}\/\d{2}\/\d{4}/.test(raw) ||
-                /number\d+|sr\s*\d+|start\s*date/i.test(raw) ||
-                /^(search|find|look|get|show)/i.test(raw)
-            );
-
-            if (!isGarbage) {
-                console.log(`[Agent] ✅ Generated search query: "${raw}"`);
-                this._cachedSearchQuery = raw;
-                return raw;
-            }
-            console.warn(`[Agent] ⚠️ Query failed validation: "${raw}" — using title fallback`);
-        } catch (e: any) {
-            console.warn('[Agent] generateSearchQuery failed:', e.message);
-        }
-
-        // Fallback: strip noise from SR title
-        const titleWords = (this.srData.title || '')
-            .toLowerCase()
-            .replace(/\b(please|review|sr|service|request|oracle|issue|problem|the|a|an|in|on|at|for|with|to|of)\b/g, '')
-            .replace(/\s+/g, ' ').trim()
-            .split(' ')
-            .filter((w: string) => w.length > 3)
-            .slice(0, 5);
-
-        const fallback = titleWords.join(' ') || 'Oracle Fusion extension';
-        this._cachedSearchQuery = fallback;
-        console.log(`[Agent] Using title fallback query: "${fallback}"`);
-        return fallback;
-    }
 
     // Two-call pre-analysis: Call 1 extracts raw facts, Call 2 diagnoses from those facts
     private async preAnalyze(): Promise<SRAnalysis> {
@@ -2475,7 +2459,7 @@ YOUR QUERY:`;
             const prev = (arr[idx - 1].content_text || '').substring(0, 80);
             const curr = (m.content_text || '').substring(0, 80);
             return curr !== prev;
-        }).slice(-16); // cap at 16 most recent after dedup
+        }).slice(-10); // cap at 10 most recent after dedup (keeps prompt within Groq token limits)
 
         // Bug 2 fix: truncate stack traces to avoid token limit exceeded
         const fullConversation = deduped
@@ -2487,7 +2471,11 @@ YOUR QUERY:`;
                 const content = stackStart > 150
                     ? raw.substring(0, stackStart) + '\n[stack trace truncated]'
                     : raw;
-                return `[${m.timestamp || 'N/A'}] ${role}:\n${content.substring(0, 600)}`;
+                const cleaned = content
+                    .replace(/best regards[\s\S]{0,200}$/i, '')
+                    .replace(/thanks[\s,]*\n[\s\S]{0,100}$/i, '')
+                    .trim();
+                return `[${m.timestamp || 'N/A'}] ${role}:\n${cleaned.substring(0, 350)}`;
             })
             .join('\n\n---\n\n');
 
@@ -2534,14 +2522,28 @@ Output JSON:
 
         const callLLM = async (prompt: string, maxTokens: number): Promise<string> => {
             if (this.getEffectiveModel() === 'groq') {
-                const res = await groq!.chat.completions.create({
-                    model: GROQ_MODEL,
-                    messages: [{ role: 'user', content: prompt }],
-                    temperature: 0,
-                    max_tokens: maxTokens,
-                    response_format: { type: 'json_object' }
-                });
-                return res.choices[0]?.message?.content || '{}';
+                try {
+                    const res = await groq!.chat.completions.create({
+                        model: GROQ_MODEL,
+                        messages: [{ role: 'user', content: prompt }],
+                        temperature: 0,
+                        max_tokens: maxTokens,
+                        response_format: { type: 'json_object' }
+                    });
+                    return res.choices[0]?.message?.content || '{}';
+                } catch (e: any) {
+                    if (e?.status === 400 && e?.error?.code === 'json_validate_failed') {
+                        // Retry without strict JSON mode — parse manually
+                        const res2 = await groq!.chat.completions.create({
+                            model: GROQ_MODEL,
+                            messages: [{ role: 'user', content: prompt }],
+                            temperature: 0,
+                            max_tokens: maxTokens,
+                        });
+                        return res2.choices[0]?.message?.content || '{}';
+                    }
+                    throw e;
+                }
             } else {
                 const res = await fetch(`${this.ollamaUrl}/api/generate`, {
                     method: 'POST',
@@ -2574,7 +2576,7 @@ Output JSON:
         };
 
         try {
-            const extractedRaw = await callLLM(extractPrompt, 800);
+            const extractedRaw = await callLLM(extractPrompt, 1200);
             console.log('[Agent] Extracted facts:', extractedRaw.substring(0, 200));
             let facts: any = {};
             try {
@@ -2590,7 +2592,7 @@ Output JSON:
             const exactTimestamps = normalizeArray(facts.exactTimestamps);
             const changesApplied = normalizeArray(facts.changesApplied);
 
-            const diagnosisRaw = await callLLM(diagnosisPrompt(extractedRaw), 1200);
+            const diagnosisRaw = await callLLM(diagnosisPrompt(extractedRaw), 1600);
             console.log('[Agent] Diagnosis:', diagnosisRaw.substring(0, 200));
             let diagnosis: any = {};
             try {
@@ -2625,7 +2627,15 @@ Output JSON:
         }
 
         // Fallback: minimal analysis
-        const fallbackQuery = await this.generateSearchQuery();
+        const titleWords = (this.srData.title || '')
+            .toLowerCase()
+            .replace(/\b(please|review|sr|service|request|oracle|issue|problem|the|a|an|in|on|at|for|with|to|of)\b/g, '')
+            .replace(/\s+/g, ' ').trim()
+            .split(' ')
+            .filter((w: string) => w.length > 3)
+            .slice(0, 5);
+        const fallbackQuery = titleWords.join(' ') || 'Oracle Fusion extension';
+
         this._srAnalysis = {
             architecture: this.srData.product || 'Unknown',
             errorChain: 'See SR messages',
@@ -2640,627 +2650,6 @@ Output JSON:
         return this._srAnalysis;
     }
 
-    // Builds a more specific web search query by upgrading the base query with error codes / bug IDs found in SR messages
-    private async generateWebQuery(): Promise<string> {
-        const baseQuery = await this.generateSearchQuery(); // reuses cache
-
-        const allText = this.getCleanMessages()
-            .map((m: any) => m.content_text || '')
-            .join(' ');
-
-        // Bug ID is the most precise anchor — use site: operator to force Oracle results
-        const bugMatch = allText.match(/Bug\s+(\d{7,})/i);
-        if (bugMatch) {
-            const query = `"${bugMatch[0]}" site:oracle.com OR site:community.oracle.com`;
-            console.log(`[Agent] Bug-anchored web query: "${query}"`);
-            return query;
-        }
-
-        // Bug 5 fix: helper to deduplicate words in final query
-        const dedup = (q: string) => [...new Set(q.trim().split(/\s+/))].join(' ');
-
-        // ORA- error codes are the next best anchor
-        const oraMatch = allText.match(/ORA-\d{4,5}/);
-        if (oraMatch) {
-            // Only prepend ORA code if not already present in baseQuery
-            const combined = baseQuery.toLowerCase().includes(oraMatch[0].toLowerCase())
-                ? `${baseQuery} oracle`
-                : `${oraMatch[0]} ${baseQuery} oracle`;
-            const query = dedup(combined);
-            console.log(`[Agent] ORA-code web query: "${query}"`);
-            return query;
-        }
-
-        // Fallback: base query + product name
-        const product = this.srData.product || '';
-        const combined = product ? `${baseQuery} ${product} oracle` : `${baseQuery} oracle`;
-        return dedup(combined);
-    }
-
-    private async planActions(question: string, userSelectedProduct?: string, style?: QuestionStyle): Promise<AgentPlan> {
-        // Fast path: direct/list questions need only local SR data — skip external tool planning
-        if (style === 'DIRECT_ANSWER' || style === 'LIST_REQUEST') {
-            return {
-                summary: 'Answering directly from SR timeline',
-                actions: [{
-                    tool: 'search_timeline',
-                    parameters: { query: question, sr_number: this.srData.sr_number },
-                    reason: 'Extract relevant messages for direct answer'
-                }]
-            };
-        }
-
-        const analysis = await this.preAnalyze(); // already cached, no extra LLM call
-        const cleanMessages = this.getCleanMessages();
-
-        const customerMessages = cleanMessages.filter((m: any) =>
-            !(m.author || '').toLowerCase().includes('@oracle.com')
-        );
-        const engineerMessages = cleanMessages.filter((m: any) =>
-            (m.author || '').toLowerCase().includes('@oracle.com')
-        );
-
-        const contextMessages = [
-            customerMessages[0],
-            customerMessages.slice(-1)[0],
-            engineerMessages.slice(-1)[0],
-        ].filter(Boolean);
-
-        const messageContext = contextMessages.length > 0
-            ? contextMessages.map((m: any) => {
-                const role = (m.author || '').includes('@oracle.com') ? '🔧 ENGINEER' : '👤 CUSTOMER';
-                return `${role} (${m.timestamp || 'N/A'}): "${(m.content_text || '').substring(0, 250).trim()}"`;
-            }).join('\n')
-            : 'No messages available yet';
-
-        const productInfo = userSelectedProduct && userSelectedProduct !== 'auto'
-            ? `\n- User-Selected Product: ${userSelectedProduct}` : '';
-
-        const hasFiles = (this.srData.files?.length ?? 0) > 0;
-        const planningTools = hasFiles
-            ? TOOLS
-            : TOOLS.filter(t => t.name !== 'analyze_files' && t.name !== 'display_component');
-        const toolDescriptions = planningTools.map(t => `- ${t.name}: ${t.description}`).join('\n');
-
-        const planningPrompt = `You are an AI agent for Oracle Support. You help engineers analyze service requests.
-
-## SR DETAILS
-- SR Number: ${this.srData.sr_number}
-- Title: ${this.srData.title || 'Unknown'}
-- Product: ${this.srData.product || 'Unknown'}${productInfo}
-- Status: ${this.srData.status || 'Unknown'}
-- Severity: ${this.srData.severity || 'Unknown'}
-- Total Messages: ${(this.srData.messages || []).length}
-
-## PRE-ANALYSIS (already computed — use to guide tool selection)
-- Hypothesis: ${analysis.hypothesis}
-- Error chain: ${analysis.errorChain}
-- Failure pattern: ${analysis.failurePattern}
-- Why previous fix failed: ${(analysis as any).whyPreviousFixFailed || 'N/A'}
-- Recommended search query: "${analysis.specificSearchQuery}"
-
-## KEY CONVERSATION (system messages filtered)
-${messageContext}
-
-## AVAILABLE TOOLS
-${toolDescriptions}
-
-## ENGINEER'S QUESTION
-"${question}"
-
-## TOOL SELECTION RULES
-- Include search_web if hypothesis involves a known error code or network/config issue
-- Include search_slack if question asks for resolution, similar cases, or error is Oracle-product-specific
-- Include search_kb if KB articles would help explain the error
-- Include extract_technical_details only if pre-analysis is missing version or config info
-- Include search_timeline only for DIRECT_ANSWER/LIST_REQUEST style questions
-- Maximum 3 tools — pick the most useful ones only
-
-Available tool names: ${planningTools.map(t => t.name).join(', ')}
-
-Output valid JSON — tool names and reasons only, NO parameters:
-{ "summary": "one sentence plan", "tools": [{ "name": "tool_name", "reason": "why this tool" }] }`;
-
-        let rawPlan: { summary: string; tools: { name: string; reason: string }[] };
-        try {
-            if (this.getEffectiveModel() === 'groq') {
-                console.log('[Agent] Using Groq for planning');
-                rawPlan = await this.planWithGroq(planningPrompt);
-            } else {
-                console.log('[Agent] Using Ollama for planning');
-                rawPlan = await this.planWithOllama(planningPrompt);
-            }
-        } catch (error: any) {
-            console.warn('[Agent] Planning failed, using fallback:', error.message);
-            return this.fallbackPlan(question, userSelectedProduct);
-        }
-
-        // ── Validate tool names — drop anything hallucinated ──────────────────
-        const validToolNames = new Set(TOOLS.map(t => t.name));
-        const validTools = (rawPlan.tools ?? []).filter(t => {
-            if (!validToolNames.has(t.name)) {
-                console.warn(`[Agent] Dropping hallucinated tool: ${t.name}`);
-                return false;
-            }
-            return true;
-        });
-
-        // ── Build AgentPlan — inject ALL parameters here, not in the LLM ─────
-        const searchQuery = await this.generateSearchQuery();
-        const webQuery = await this.generateWebQuery();
-        const issue = extractIssueFromSR(this.srData, userSelectedProduct);
-
-        const VALID_CHANNELS = new Set([
-            'help-vb-studio', 'help-visualbuilder', 'vbs-support-coord',
-            'help-vbstudio', 'help-fusion', 'help-hcm',
-            'help-oci', 'help-redwood', 'help-scm', 'help-vbcs',
-            'help-procurement', 'help-integration', 'help-apex',
-        ]);
-
-        const actions: PlanAction[] = validTools.map(t => {
-            switch (t.name) {
-                case 'search_web':
-                    return { tool: 'search_web', parameters: { query: webQuery }, reason: t.reason };
-
-                case 'search_slack': {
-                    const channel = issue.suggestedChannels.find((c: string) => VALID_CHANNELS.has(c));
-                    return {
-                        tool: 'search_slack',
-                        parameters: { query: searchQuery, ...(channel ? { channel } : {}) },
-                        reason: t.reason
-                    };
-                }
-
-                case 'search_kb':
-                    return { tool: 'search_kb', parameters: { query: analysis.specificSearchQuery }, reason: t.reason };
-
-                case 'search_timeline':
-                    return {
-                        tool: 'search_timeline',
-                        parameters: { query: question, sr_number: this.srData.sr_number },
-                        reason: t.reason
-                    };
-
-                default:
-                    return { tool: t.name, parameters: {}, reason: t.reason };
-            }
-        });
-
-        const plan: AgentPlan = { summary: rawPlan.summary, actions };
-
-        console.log('[Agent] Plan:', plan.actions.map(a => ({
-            tool: a.tool, query: (a.parameters as any)?.query, channel: (a.parameters as any)?.channel ?? '(global)'
-        })));
-
-        return plan;
-    }
-
-    // ✅ NEW: Planning with Groq
-    private async planWithGroq(prompt: string): Promise<{ summary: string; tools: { name: string; reason: string }[] }> {
-        if (!groq) throw new Error('Groq not initialized');
-
-        const response = await groq.chat.completions.create({
-            model: GROQ_MODEL,
-            messages: [{ role: 'user', content: prompt }],
-            temperature: 0.1,
-            max_tokens: 300,
-            response_format: { type: 'json_object' }
-        });
-
-        const content = response.choices[0]?.message?.content;
-        if (!content) throw new Error('No response from Groq');
-
-        const plan = PlanWithGroqSchema.safeParse(JSON.parse(content));
-        if (!plan.success) {
-            console.warn('[Agent] planWithGroq Zod validation failed:', plan.error.flatten());
-            throw new Error('Invalid plan structure from LLM');
-        }
-        return plan.data;
-    }
-
-    private async planWithOllama(prompt: string): Promise<{ summary: string; tools: { name: string; reason: string }[] }> {
-        const res = await fetch(`${this.ollamaUrl}/api/generate`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-                model: this.ollamaModel,
-                prompt,
-                stream: false,
-                format: 'json',
-                options: { temperature: 0.1, num_predict: 300, num_ctx: 4096 }
-            })
-        });
-
-        if (!res.ok) throw new Error(`Ollama planning failed: ${res.status}`);
-        const data = await res.json() as any;
-        const plan = PlanWithGroqSchema.safeParse(JSON.parse(data.response ?? '{}'));
-        if (!plan.success) {
-            console.warn('[Agent] planWithOllama Zod validation failed:', plan.error.flatten());
-            throw new Error('Invalid plan structure from LLM');
-        }
-        return plan.data;
-    }
-
-
-
-    private fallbackPlan(question: string, userSelectedProduct?: string): AgentPlan {
-        const lowerQ = question.toLowerCase();
-        const actions: PlanAction[] = [];
-
-        // Check for Slack search request - SMART VERSION
-        if (lowerQ.includes('slack') ||
-            lowerQ.includes('discussion') ||
-            lowerQ.includes('team') ||
-            lowerQ.includes('has anyone') ||
-            lowerQ.includes('anyone discussed') ||
-            lowerQ.includes('similar issue') ||
-            lowerQ.includes('mentioned in slack')) {
-
-            console.log('[Agent] Slack search requested, extracting issue from SR...');
-
-            // ✅ Extract with user's product selection
-            const issue = extractIssueFromSR(this.srData, userSelectedProduct);
-
-            // ✅ Check if Slack should be used for this product
-            if (!shouldUseSlack(issue.product || 'general')) {
-                console.log(`[Agent] Product ${issue.product} doesn't use Slack, suggesting KB search instead`);
-                actions.push({
-                    tool: 'search_kb',
-                    parameters: { query: buildSlackQuery(issue) },
-                    reason: `Product ${issue.product} uses KB/Google instead of Slack`
-                });
-                return {
-                    summary: `Will search knowledge base (Slack not used for ${issue.product})`,
-                    actions
-                };
-            }
-
-            const searchQuery = buildSlackQuery(issue);
-
-            console.log('[Agent] Extracted issue:', {
-                errorCodes: issue.errorCodes,
-                technology: issue.technology,
-                channels: issue.suggestedChannels, // ✅ Plural
-                searchQuery
-            });
-
-            // Only search if we have a meaningful query
-            if (searchQuery && searchQuery !== 'general') {
-                // ✅ Handle multiple channels
-                if (issue.suggestedChannels.length > 0) {
-                    // Search each suggested channel (for VBCS: both help-visualbuilder and help-vb-studio)
-                    issue.suggestedChannels.forEach((channel, index) => {
-                        actions.push({
-                            tool: 'search_slack',
-                            parameters: {
-                                query: searchQuery,
-                                channel: channel,
-                                limit: 5 // Limit per channel
-                            },
-                            reason: `Searching #${channel} for "${searchQuery}"`
-                        });
-                    });
-                } else {
-                    // No specific channels, do general search
-                    actions.push({
-                        tool: 'search_slack',
-                        parameters: {
-                            query: searchQuery,
-                            limit: 10
-                        },
-                        reason: `Searching Slack for "${searchQuery}"`
-                    });
-                }
-            } else {
-                console.log('[Agent] No specific issue found, searching with SR title');
-                actions.push({
-                    tool: 'search_slack',
-                    parameters: {
-                        query: this.srData.title || 'issue',
-                        limit: 5
-                    },
-                    reason: 'Searching Slack with SR title'
-                });
-            }
-        }
-
-        // Check for SR summary request
-        if (lowerQ.includes('summary') || lowerQ.includes('overview') || lowerQ.includes('about')) {
-            if (!actions.some(a => a.tool === 'get_sr_summary')) {
-                actions.push({
-                    tool: 'get_sr_summary',
-                    parameters: { include_timeline: true },
-                    reason: 'Get SR overview'
-                });
-            }
-        }
-
-        // Check for error/issue investigation
-        if (lowerQ.includes('error') || lowerQ.includes('issue') || lowerQ.includes('problem') || lowerQ.includes('fail')) {
-            if (!actions.some(a => a.tool === 'extract_technical_details')) {
-                actions.push({
-                    tool: 'extract_technical_details',
-                    parameters: { focus: 'errors' },
-                    reason: 'Extract error codes and issues'
-                });
-            }
-
-            if (!actions.some(a => a.tool === 'search_timeline')) {
-                actions.push({
-                    tool: 'search_timeline',
-                    parameters: { query: question, focus: 'errors' },
-                    reason: 'Find error messages in timeline'
-                });
-            }
-        }
-
-        // Check for file analysis
-        if (lowerQ.includes('file') || lowerQ.includes('screenshot') || lowerQ.includes('har') || lowerQ.includes('log')) {
-            actions.push({
-                tool: 'analyze_files',
-                parameters: { file_type: 'all' },
-                reason: 'Analyze uploaded files'
-            });
-        }
-
-        // Check for version/configuration info
-        if (lowerQ.includes('version') || lowerQ.includes('config') || lowerQ.includes('setup')) {
-            if (!actions.some(a => a.tool === 'extract_technical_details')) {
-                actions.push({
-                    tool: 'extract_technical_details',
-                    parameters: { focus: 'versions' },
-                    reason: 'Extract version information'
-                });
-            }
-        }
-
-        // Check for KB/documentation search
-        if (lowerQ.includes('kb') || lowerQ.includes('documentation') || lowerQ.includes('article') || lowerQ.includes('doc')) {
-            actions.push({
-                tool: 'search_kb',
-                parameters: { query: question },
-                reason: 'Search knowledge base'
-            });
-        }
-
-        // Default: search timeline if no specific tool matched
-        if (actions.length === 0) {
-            actions.push({
-                tool: 'search_timeline',
-                parameters: { query: question },
-                reason: 'Search message timeline'
-            });
-        }
-
-        // Limit to max 3 actions to avoid overload
-        const limitedActions = actions.slice(0, 3);
-
-        return {
-            summary: `Will use ${limitedActions.length} tool${limitedActions.length > 1 ? 's' : ''} to answer your question`,
-            actions: limitedActions
-        };
-    }
-
-    private async synthesizeAnswer(question: string, context: AgentContext, style?: QuestionStyle): Promise<string> {
-        const validGathered = Object.entries(context.gathered)
-            .filter(([_, result]) => result && !result.failed)
-            .map(([tool, result]) => {
-                const simplified = this.simplifyResult(result);
-                return `### ${tool}\n${JSON.stringify(simplified, null, 2)}`;
-            })
-            .join('\n\n');
-
-        const cleanMessages = this.getCleanMessages();
-        const meaningfulCustomerMsgs = cleanMessages.filter((m: any) => {
-            const isCustomer = !(m.author || '').includes('@oracle.com');
-            const hasContent = (m.content_text || '').trim().length > 60;
-            const isNoise = /contact information|has changed|please review|respond as needed/i
-                .test(m.content_text || '');
-            return isCustomer && hasContent && !isNoise;
-        });
-        const customerProblem = meaningfulCustomerMsgs
-            .sort((a: any, b: any) => (b.content_text || '').length - (a.content_text || '').length)
-        [0]?.content_text?.substring(0, 500) || '';
-
-        const engineerDiagnosis = cleanMessages
-            .filter((m: any) =>
-                (m.author || '').includes('@oracle.com') &&
-                (m.content_text || '').length > 80 &&
-                !/please review|checking with internal/i.test(m.content_text || '')
-            )
-            .sort((a: any, b: any) => (b.content_text || '').length - (a.content_text || '').length)
-        [0]?.content_text?.substring(0, 400) || '';
-
-        if (!validGathered) {
-            const rawContext = cleanMessages.slice(0, 10)
-                .map((m: any, i: number) =>
-                    `[${i + 1}] ${m.author || 'Unknown'} (${m.timestamp || 'no time'}): ${(m.content_text || '').substring(0, 300)}`)
-                .join('\n\n');
-
-            const directPrompt = `You are an experienced Oracle Support engineer analyzing SR ${context.srNumber}.
-
-**Engineer's Question:** ${question}
-**SR Title:** ${context.title} | **Product:** ${context.product} | **Status:** ${context.status || 'Unknown'}
-
-**SR Messages (system messages filtered):**
-${rawContext}
-
-Note: External search tools were unavailable. Answer using only the SR data above.
-Write as a senior engineer briefing a colleague — direct, specific, under 350 words. Always answer in a nicely formatted manner.`;
-
-            try {
-                if (this.getEffectiveModel() === 'groq') {
-                    return await this.synthesizeWithGroq(directPrompt);
-                } else {
-                    return await this.synthesizeWithOllama(directPrompt);
-                }
-            } catch (err) {
-                return this.createFallbackAnswer(question, context);
-            }
-        }
-
-        // Template fill detection — inject real SR metadata so placeholders get filled with actual values
-        const isTemplateFill = question.includes('<') && (
-            /fill|template|escalation|who:/i.test(question) ||
-            question.split('\n').length > 4 // multi-line = likely a pasted template
-        );
-
-        if (isTemplateFill) {
-            const srAnalysisForTemplate = this._srAnalysis as any;
-
-            // Extract customer name from first non-oracle message author
-            const customerMsg = this.getCleanMessages().find((m: any) => !(m.author || '').includes('@oracle.com'));
-            const customerName = customerMsg?.author
-                ? customerMsg.author.split('@')[0].replace(/\./g, ' ').replace(/\b\w/g, (c: string) => c.toUpperCase())
-                : 'Unknown';
-
-            const templatePrompt = `You are filling out an Oracle escalation/status template.
-
-## SR METADATA (use these exact values — never write "Unknown" if you can derive it):
-- SR Number: ${this.srData.sr_number}
-- Product: ${this.srData.product || 'Unknown'}
-- Severity: ${this.srData.severity || 'Unknown'}
-- Status: ${this.srData.status || 'Unknown'}
-- Customer: ${customerName}
-- Account: ${this.srData.account || this.srData.customer || 'Unknown'}
-- Assigned To: ${this.srData.owner || this.srData.assigned_to || 'Unknown'}
-
-## DIAGNOSIS:
-- Error chain: ${srAnalysisForTemplate?.errorChain || 'See SR messages'}
-- Failure pattern: ${srAnalysisForTemplate?.failurePattern || 'See SR messages'}
-- Root cause: ${srAnalysisForTemplate?.hypothesis || 'Under investigation'}
-- Why previous fix failed: ${srAnalysisForTemplate?.whyPreviousFixFailed || 'N/A'}
-- Specific fix: ${srAnalysisForTemplate?.specificFix || 'Under investigation'}
-- Key facts: ${(srAnalysisForTemplate?.keyFacts || []).join('; ') || 'See messages'}
-
-## SEARCH CONTEXT (for "Action" and "Next Steps" fields):
-${validGathered.substring(0, 1500)}
-
-## TEMPLATE TO FILL:
-${question}
-
-## RULES:
-- Fill EVERY field — no <placeholders> in your output
-- TEMPERATURE: "Hot" if customer reported repeated outages or business impact, else "Warm"
-- SR SUB-STATUS: "CUS" if waiting on customer, "SUP" if waiting on support, "DEV" if bug filed
-- HISTORY: chronological bullet points, 3-5 items max
-- Return ONLY the filled template — no preamble, no "Here is the filled template:" header`;
-
-            try {
-                if (this.getEffectiveModel() === 'groq') {
-                    const res = await groq!.chat.completions.create({
-                        model: GROQ_MODEL,
-                        messages: [{ role: 'user', content: templatePrompt }],
-                        temperature: 0.1,
-                        max_tokens: 1200
-                    });
-                    const filled = res.choices[0]?.message?.content?.trim();
-                    if (filled) return filled;
-                } else {
-                    const res = await fetch(`${this.ollamaUrl}/api/generate`, {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({
-                            model: this.ollamaModel,
-                            prompt: templatePrompt,
-                            stream: false,
-                            options: { temperature: 0.1, num_predict: 1200, num_ctx: 8192 }
-                        })
-                    });
-                    if (res.ok) {
-                        const data = await res.json() as any;
-                        const filled = data.response?.trim();
-                        if (filled) return filled;
-                    }
-                }
-            } catch (e: any) {
-                console.warn('[Agent] Template fill failed, falling back to normal synthesis:', e.message);
-            }
-        }
-
-        // For DIRECT_ANSWER and LIST_REQUEST, use the style-specific prompt from buildSynthesisPrompt
-        // instead of the long research-oriented default prompt below
-        if (style === 'DIRECT_ANSWER' || style === 'LIST_REQUEST') {
-            const srAnalysisForStyle = this._srAnalysis;
-            if (srAnalysisForStyle) {
-                const histCtx = this.chatHistory.length > 0
-                    ? `## CONVERSATION HISTORY:\n` + this.chatHistory.slice(-4)
-                        .map(h => `${h.role === 'user' ? '👤' : '🤖'} ${h.content.substring(0, 300)}`).join('\n') + '\n'
-                    : '';
-                const prompt = this.buildSynthesisPrompt(question, style, srAnalysisForStyle, validGathered, histCtx);
-                try {
-                    if (this.getEffectiveModel() === 'groq') return await this.synthesizeWithGroq(prompt);
-                    else return await this.synthesizeWithOllama(prompt);
-                } catch (e: any) {
-                    console.warn('[Agent] Style-specific synthesis failed, falling back:', e.message);
-                }
-            }
-        }
-
-        const srAnalysis = this._srAnalysis as any;
-        const analysisSection = srAnalysis?.hypothesis ? `
-## WHAT YOU ALREADY DIAGNOSED (use as your foundation):
-- Error chain: ${srAnalysis.errorChain}
-- Failure pattern: ${srAnalysis.failurePattern}
-- What was tried: ${srAnalysis.whatWasTried}
-- Why that fix didn't work: ${srAnalysis.whyPreviousFixFailed || 'N/A'}
-- Root cause hypothesis: ${srAnalysis.hypothesis}
-- Specific fix identified: ${srAnalysis.specificFix || 'See next steps'}
-- Key evidence: ${(srAnalysis.keyFacts as string[]).map((f: string) => `• ${f}`).join('\n')}
-` : `
-## SR SNAPSHOT
-- Customer's Core Problem: "${customerProblem.substring(0, 400)}"
-- Last Engineer Action: "${engineerDiagnosis.substring(0, 300)}"
-`;
-
-        const historySection = this.chatHistory.length > 0
-            ? `\n## CONVERSATION HISTORY (this session — build on previous answers, don't repeat):\n` +
-            this.chatHistory.slice(-8).map(h =>
-                `${h.role === 'user' ? '👤 Engineer' : '🤖 Agent'}: ${h.content.substring(0, 400)}`
-            ).join('\n\n') + '\n\nRULE: If this question is a follow-up, answer only the delta — don\'t repeat what was already covered above.\n'
-            : '';
-
-        const synthesisPrompt = `You are a senior Oracle Support engineer helping a colleague with SR ${context.srNumber}.
-- Product: ${context.product} | Status: ${context.status}
-- Title: ${context.title}
-${historySection}${analysisSection}
-## ENGINEER'S QUESTION
-"${question}"
-
-## SEARCH RESULTS (only cite sources from this section — never invent):
-${validGathered}
-
-Answer naturally and directly, like a senior colleague in a Slack message.
-- Match your format to the question: summary → paragraph; specific value → one sentence; diagnosis → use headers
-- Only use Root Cause / Specific Fix / Evidence layout if they're explicitly asking for a diagnosis
-- Use markdown only when it genuinely helps (lists for multiple items, bold for exact values/commands)
-- Cite sources naturally inline — only from the SEARCH RESULTS section above, never invented
-- If no relevant Slack results exist, don't mention Slack at all
-- Short question = short answer. Complex question = detailed answer. Max 400 words.  Always answer in a nicely formatted manner.`;
-
-        if (!this._synthesisLogged) {
-            this._synthesisLogged = true;
-            console.log(`\n${'═'.repeat(60)}\n[SYNTHESIS INPUT]\nQuestion: ${question}\nHypothesis: ${this._srAnalysis?.hypothesis || 'N/A'}\nTools gathered: ${Object.keys(context.gathered).join(', ')}`);
-            Object.entries(context.gathered).forEach(([tool, result]) => {
-                console.log(`  └─ ${tool}: ${this.summarizeToolResult(tool, result)}`);
-            });
-            console.log(`Prompt length: ${synthesisPrompt.length} chars\n${'═'.repeat(60)}\n`);
-        }
-
-        try {
-            // ✅ ROUTE TO GROQ OR OLLAMA
-            if (this.getEffectiveModel() === 'groq') {
-                console.log('[Agent] Using Groq for synthesis');
-                return await this.synthesizeWithGroq(synthesisPrompt);
-            } else {
-                console.log('[Agent] Using Ollama for synthesis');
-                return await this.synthesizeWithOllama(synthesisPrompt);
-            }
-        } catch (error: any) {
-            console.error('[Agent] Synthesis error:', error);
-            return this.createFallbackAnswer(question, context);
-        }
-    }
 
     // ✅ NEW: Synthesize with Groq
     private async synthesizeWithGroq(prompt: string): Promise<string> {
