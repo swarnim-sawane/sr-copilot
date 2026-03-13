@@ -49,7 +49,7 @@ import {
   getJobStats,
   type KBLink,
 } from './jobs.js';
-import { generateKbQuery, generateSRSummary, generateChatResponseWithModel, groq, GROQ_MODEL } from './llm.js';
+import { generateKbQuery, generateSRSummary, generateChatResponseWithModel, groq, GROQ_MODEL, ocaClient } from './llm.js';
 
 import { indexSR, searchSRChunks } from './vector.js';
 import { Agent, getSRAnalysisFromCache } from './agent-v2.js';
@@ -474,7 +474,7 @@ app.post('/srs/:srNumber/files', upload.single('file'), async (req, res) => {
         fileType === 'har' ? 'HAR' :
         fileType === 'screenshot' ? 'screenshot' :
         fileType === 'log' ? 'log' : 'file';
-      new Agent(sr as any).fillTemplate(dataTpl, true, { name: file.originalname, type: inferredType })
+      new Agent(sr as any).fillTemplate(dataTpl, { name: file.originalname, type: inferredType })
         .then(content => {
           saveGeneratedTemplate({
             id: crypto.randomUUID(),
@@ -1032,14 +1032,15 @@ Rules:
 
 app.post('/sr/:srNumber/chat', async (req, res) => {
   const { srNumber } = req.params;
-  const { question, history, mode, product, useGroq } = req.body;
+  const { question, history, mode, product } = req.body;
 
   if (!question) {
     return res.status(400).json({ error: 'question is required' });
   }
 
   try {
-    console.log('[SR Chat] Question for', srNumber, ':', question, 'Mode:', mode, 'Model:', useGroq ? 'Groq' : 'Ollama', 'Product:', product);
+    const modelLabel = ocaClient ? 'OCA' : (CAPS.groq ? 'Groq' : 'Ollama');
+    console.log('[SR Chat] Question for', srNumber, ':', question, 'Mode:', mode, 'Model:', modelLabel, 'Product:', product);
 
     const sr = getSRByNumber(srNumber);
     if (!sr) {
@@ -1079,8 +1080,6 @@ app.post('/sr/:srNumber/chat', async (req, res) => {
 
     if (mode === 'deep') {
       try {
-        console.log(`[SR Chat] Starting deep mode with ${useGroq ? 'Groq' : 'Ollama'}...`);
-
         const agent = new Agent(srData);
 
         const agentResult = await agent.run(
@@ -1106,7 +1105,6 @@ app.post('/sr/:srNumber/chat', async (req, res) => {
             })}\n\n`);
           },
           product || 'auto',
-          useGroq || false,
           mergedHistory
         );
 
@@ -1162,14 +1160,13 @@ app.post('/sr/:srNumber/chat', async (req, res) => {
     } else {
       // Quick mode
       try {
-        console.log(`[SR Chat] Starting quick mode with ${useGroq ? 'Groq' : 'Ollama'}...`); // ✅ Better log
+        console.log(`[SR Chat] Starting quick mode with ${modelLabel}...`); // ✅ Better log
 
         // ✅ Use new function with model selection
         await generateChatResponseWithModel(
           srData,
           question,
           mergedHistory,
-          useGroq || false,  // ✅ Pass model preference
           (chunk: string) => {
             fullAnswer += chunk;
             res.write(`data: ${JSON.stringify({
@@ -1268,7 +1265,7 @@ app.get('/api/templates', (_req, res) => {
 // POST /api/sr/:srNumber/template — fill a specific template with LLM
 app.post('/api/sr/:srNumber/template', async (req, res) => {
   const { srNumber } = req.params;
-  const { templateId, triggeredBy = 'manual', fileContext, additionalContext, useGroq = false } = req.body;
+  const { templateId, triggeredBy = 'manual', fileContext, additionalContext } = req.body;
 
   try {
     const sr = getSRByNumber(srNumber);
@@ -1282,7 +1279,7 @@ app.post('/api/sr/:srNumber/template', async (req, res) => {
     normalizeAssignedTo(srData);
 
     const agent = new Agent(srData);
-    const content: string = await agent.fillTemplate(template, true, fileContext, additionalContext);
+    const content: string = await agent.fillTemplate(template, fileContext, additionalContext);
     const processed = postProcessTemplate(content);
 
     if (!content || content.trim().length < 20) {
@@ -1479,6 +1476,8 @@ app.get('/api/capabilities', (_req, res) => {
     groq: CAPS.groq,
     bugdb: CAPS.bugdb,
     ollama: CAPS.ollama,
+    oca: CAPS.oca,
+    ocaStale: CAPS.ocaStale,
     checkedAt: CAPS.checkedAt,
   });
 });

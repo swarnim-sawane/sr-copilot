@@ -1,6 +1,6 @@
 // backend/agent-v2.ts
 import { TOOLS, Tool } from './tools.js';
-import { isSystemMessage, groq, GROQ_MODEL, embedText } from './llm.js';
+import { isSystemMessage, groq, GROQ_MODEL, embedText, ocaClient, callWithOCA } from './llm.js';
 
 const GROQ_FAST_MODEL = 'llama-3.1-8b-instant';
 import { extractIssueFromSR, buildSlackQuery, shouldUseSlack } from './issue-extractor.js';
@@ -176,7 +176,6 @@ export class Agent {
     private ollamaUrl: string;
     private ollamaModel: string;
     private userSelectedProduct?: string;
-    private useGroq: boolean = false;
     private _cachedSearchQuery: string | null = null;
     private _srAnalysis: SRAnalysis | null = null;
     private chatHistory: Array<{ role: string, content: string }> = [];
@@ -196,16 +195,14 @@ export class Agent {
         onToolUse: (tool: string, input: any) => void,
         onResult: (result: any) => void,
         userSelectedProduct?: string,
-        useGroq: boolean = false,
         chatHistory: Array<{ role: string, content: string }> = []
     ): Promise<AgentResult> {
         try {
             this.userSelectedProduct = userSelectedProduct;
-            this.useGroq = useGroq;
             this.chatHistory = chatHistory;
             this._mergedMsgLogged = false;
             this._synthesisLogged = false;
-            console.log(`[Agent] Running with model: ${useGroq ? 'Groq' : 'Ollama'}`);
+            console.log(`[Agent] Running with model: ${this.getEffectiveModel().toUpperCase()}`);
 
             // ── STEP 0: Classify FIRST — before preAnalyze, before planning ──────────
             const style = await this.classifyQuestion(question);
@@ -250,7 +247,9 @@ Max 300 words.`;
                 onThought('Generating direct follow-up answer...');
                 let shortcutAnswer = '';
                 try {
-                    if (this.getEffectiveModel() === 'groq') {
+                    if (this.getEffectiveModel() === 'oca') {
+                        shortcutAnswer = await callWithOCA(shortcutPrompt, 600);
+                    } else if (this.getEffectiveModel() === 'groq') {
                         const r = await groq!.chat.completions.create({
                             model: GROQ_MODEL,
                             messages: [{ role: 'user', content: shortcutPrompt }],
@@ -614,12 +613,10 @@ Max 300 words.`;
     // Fill an official SmartText template with SR data using the LLM
     async fillTemplate(
         template: { id: string; name: string; fill_prompt: string; structure: string },
-        useGroq: boolean = false,
         fileContext?: { name: string; type?: string },
         additionalContext?: string
     ): Promise<string> {
 
-        this.useGroq = useGroq;
         console.log('[fillTemplate] assigned_to:', this.srData.assigned_to);
         let realIssue = this.srData.title || 'Unknown issue';
         try {
@@ -716,24 +713,20 @@ RULES:
 - Return ONLY the filled template text, clean and ready to copy-paste`;
 
         console.log(`[fillTemplate] Using ${this.getEffectiveModel()} for template: ${template.name}`);
-        if (this.getEffectiveModel() === 'groq') {
+        if (this.getEffectiveModel() === 'oca') {
+            return await this.synthesizeWithOCA(prompt, 800);
+        } else if (this.getEffectiveModel() === 'groq') {
             return await this.synthesizeWithGroq(prompt);
         }
         return await this.synthesizeWithOllama(prompt);
     }
 
-    /** Returns 'groq' or 'ollama' based on preference + runtime availability */
-    private getEffectiveModel(): 'groq' | 'ollama' {
-        const preferred = this.useGroq ? 'groq' : 'ollama';
-        if (preferred === 'groq' && !CAPS.groq) {
-            console.log('[Agent] Groq unavailable (VPN?) — falling back to Ollama');
-            return 'ollama';
-        }
-        if (preferred === 'ollama' && !CAPS.ollama) {
-            console.log('[Agent] Ollama unavailable — falling back to Groq');
-            return 'groq';
-        }
-        return preferred;
+    /** Returns 'oca', 'groq', or 'ollama' based on availability (OCA preferred). */
+    private getEffectiveModel(): 'oca' | 'groq' | 'ollama' {
+        if (ocaClient) return 'oca';
+        if (CAPS.groq) return 'groq';
+        if (CAPS.ollama) return 'ollama';
+        return 'groq';
     }
 
     // Returns only meaningful SR messages, filtered using llm.ts's battle-tested logic
@@ -844,7 +837,7 @@ RULES:
 
         const prompt = `You are a Tier 3 Oracle Support Engineer.
 Extract the CORE TECHNICAL ISSUE from this SR conversation.
-SR Product: ${this.srData.product || 'Unknown'} — use THIS product name only. Do not substitute or infer a different product.
+SR Product: ${this.srData.product || 'Oracle'} — use THIS product name only. Do not substitute or infer a different product.
 DO NOT include email signatures, pleasantries, "Hi Team", or "Thanks".
 DO NOT output conversational filler like "The issue is...".
 OUTPUT EXACTLY ONE SHORT SENTENCE describing the technical problem or error.
@@ -860,7 +853,9 @@ ${snippet}`;
                 const truncated = !/[.!?]/.test(lastChar) && !/\s/.test(lastChar);
                 return truncated ? text + '...' : text;
             };
-            if (this.getEffectiveModel() === 'groq') {
+            if (this.getEffectiveModel() === 'oca') {
+                return (await callWithOCA(prompt, 250)).trim();
+            } else if (this.getEffectiveModel() === 'groq') {
                 const res = await groq!.chat.completions.create({
                     model: GROQ_FAST_MODEL,
                     messages: [{ role: 'user', content: prompt }],
@@ -932,7 +927,7 @@ ${snippet}`;
         slackError: string; slackComponent: string; slackSymptom: string; docs: string; web: string; vector: string;
     }> {
         const prompt = `SR technical issue: ${realIssue}
-Product: ${this.srData.product || 'Unknown'}
+Product: ${this.srData.product || 'Oracle'}
 
 Generate 6 short search queries. Each MUST be semantically different.
 Output exactly 6 lines, no labels, no punctuation at end of line.
@@ -1020,7 +1015,11 @@ Rules:
         };
 
         try {
-            if (this.getEffectiveModel() === 'groq') {
+            if (this.getEffectiveModel() === 'oca') {
+                const raw = await callWithOCA(prompt, 400);
+                const lines = raw.split('\n').map(stripLabel).filter((l: string) => l.length > 5);
+                return diversifyAndReturn(lines);
+            } else if (this.getEffectiveModel() === 'groq') {
                 const res = await groq!.chat.completions.create({
                     model: GROQ_MODEL,
                     messages: [{ role: 'user', content: prompt }],
@@ -1075,7 +1074,11 @@ Use technical terms. No greetings. No "I". Just the resolution content.
 Max 60 words.`;
 
         try {
-            if (this.getEffectiveModel() === 'groq') {
+            if (this.getEffectiveModel() === 'oca') {
+                const raw = await callWithOCA(prompt, 150);
+                console.log(`[Agent] HyDE raw response: "${raw.substring(0, 120)}"`);
+                return raw.trim() || realIssue;
+            } else if (this.getEffectiveModel() === 'groq') {
                 const res = await groq!.chat.completions.create({
                     model: GROQ_MODEL,
                     messages: [{ role: 'user', content: prompt }],
@@ -1489,6 +1492,8 @@ RULE-O: Commit to your answer. You are a 10-year Oracle veteran — you reason f
    "not confirmed for this SR", "general best practice", or "you might want to".
    If the fix step is from docs or Slack rather than SR messages, present it
    as the actionable answer — these sources are exactly why you searched them.
+RULE-P: Never emit a numbered step that contains no actionable content. If you cannot complete a step with specific information from sources, omit it entirely rather than leaving it blank or adding only a citation.
+RULE-Q: If a source says "follow the knowledge article" or "see the KA" without providing the article number or URL, do NOT instruct the engineer to follow it. Instead write: "Internal engineering note [SOURCE N] references a KA — obtain the article number from that thread before proceeding."
 
 FORMAT RULES:
 - Resolution/fix question → use headers: ## Root Cause, ## Fix, ## Verification
@@ -1503,8 +1508,12 @@ ENGINEER'S QUESTION: ${question}
 Think through the sources above. What do they tell you about this issue?
 Answer now, citing sources inline:`;
 
+        const fullPrompt = `${systemPrompt}\n\n${userPrompt}`;
+
         try {
-            if (this.getEffectiveModel() === 'groq') {
+            if (this.getEffectiveModel() === 'oca') {
+                return await this.synthesizeWithOCA(fullPrompt, 1500);
+            } else if (this.getEffectiveModel() === 'groq') {
                 const res = await groq!.chat.completions.create({
                     model: GROQ_MODEL,
                     messages: [
@@ -1517,7 +1526,6 @@ Answer now, citing sources inline:`;
                 return res.choices[0]?.message?.content?.trim() ||
                     'Could not generate answer — please try again.';
             } else {
-                const fullPrompt = `${systemPrompt}\n\n${userPrompt}`;
                 const res = await fetch(`${this.ollamaUrl}/api/generate`, {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
@@ -1636,7 +1644,7 @@ Answer now, citing sources inline:`;
         }
 
         const prompt = `You are a senior Oracle Support engineer.
-SR: ${this.srData.sr_number} | Product: ${this.srData.product || 'Unknown'}
+SR: ${this.srData.sr_number} | Product: ${this.srData.product || 'Oracle'}
 Title: ${this.srData.title || ''}
 
 SR CONVERSATION (complete thread):
@@ -1651,7 +1659,9 @@ Answer using ONLY the SR conversation above.
 - No external sources, no invented knowledge`;
 
         console.log(`[Agent] synthesizeFromMessages: ${msgs.length} chars of SR context`);
-        if (this.getEffectiveModel() === 'groq') {
+        if (this.getEffectiveModel() === 'oca') {
+            return await this.synthesizeWithOCA(prompt, 1000);
+        } else if (this.getEffectiveModel() === 'groq') {
             return await this.synthesizeWithGroq(prompt);
         }
         return await this.synthesizeWithOllama(prompt);
@@ -1695,7 +1705,7 @@ Answer using ONLY the SR conversation above.
 
         const prompt = `You are an Oracle Support engineer investigating this issue:
 "${realIssue}"
-Product: ${this.srData.product || 'Unknown'}
+Product: ${this.srData.product || 'Oracle'}
 
 ENGINEER'S QUESTION: "${question}"
 
@@ -1766,7 +1776,10 @@ Invalid query example: search for previous customer messages about build executo
                     openQuestions: Array.isArray(data.openQuestions) ? data.openQuestions : [],
                 };
             };
-            if (this.getEffectiveModel() === 'groq') {
+            if (this.getEffectiveModel() === 'oca') {
+                const raw = await callWithOCA(prompt, 1200);
+                return parseThink(raw);
+            } else if (this.getEffectiveModel() === 'groq') {
                 const res = await groq!.chat.completions.create({
                     model: GROQ_MODEL,
                     messages: [{ role: 'user', content: prompt }],
@@ -1990,7 +2003,9 @@ Do not add new information. Do not search anything. Just reformat or extract wha
 If they asked for "only the template" — return only the filled template section, cleanly formatted.  Always answer in a nicely formatted manner.`;
 
         try {
-            if (this.getEffectiveModel() === 'groq') {
+            if (this.getEffectiveModel() === 'oca') {
+                return await callWithOCA(prompt, 800);
+            } else if (this.getEffectiveModel() === 'groq') {
                 const res = await groq!.chat.completions.create({
                     model: GROQ_MODEL,
                     messages: [{ role: 'user', content: prompt }],
@@ -2143,7 +2158,9 @@ Return ONLY the draft text. No preamble.`;
 
         try {
             let draft = '';
-            if (this.getEffectiveModel() === 'groq') {
+            if (this.getEffectiveModel() === 'oca') {
+                draft = await this.synthesizeWithOCA(prompt, 1000);
+            } else if (this.getEffectiveModel() === 'groq') {
                 const res = await groq!.chat.completions.create({
                     model: GROQ_MODEL,
                     messages: [{ role: 'user', content: prompt }],
@@ -2337,7 +2354,9 @@ Respond with JSON only: { "style": "<CATEGORY>" }`;
         try {
             let raw: string | null = null;
 
-            if (this.getEffectiveModel() === 'groq') {
+            if (this.getEffectiveModel() === 'oca') {
+                raw = await callWithOCA(prompt, 200);
+            } else if (this.getEffectiveModel() === 'groq') {
                 const res = await groq!.chat.completions.create({
                     model: GROQ_MODEL,
                     messages: [{ role: 'user', content: prompt }],
@@ -2375,7 +2394,9 @@ Respond with JSON only: { "style": "<CATEGORY>" }`;
             try {
                 const retryPrompt = `Classify into one word — CONVERSATIONAL, REFINEMENT, DRAFT_RESPONSE, BUG_LOOKUP, RESEARCH, DIRECT_ANSWER, LIST_REQUEST, or TEMPLATE_FILL: "${question}"`;
                 let retryRaw: string | null = null;
-                if (this.getEffectiveModel() === 'groq') {
+                if (this.getEffectiveModel() === 'oca') {
+                    retryRaw = await callWithOCA(retryPrompt, 50);
+                } else if (this.getEffectiveModel() === 'groq') {
                     const res = await groq!.chat.completions.create({
                         model: GROQ_FAST_MODEL,
                         messages: [{ role: 'user', content: retryPrompt }],
@@ -2494,7 +2515,8 @@ Output JSON:
   "changesApplied": ["what was actually changed and when"],
   "engineerDiagnosis": "exact quote of the engineer's assessment if any",
   "customerObservations": ["exact quotes of what the customer observed"]
-}`;
+}`
+            + '\n\nIMPORTANT: Respond with ONLY a valid JSON object. Start with { and end with }. No markdown, no code fences, no explanation before or after the JSON.';
 
         // ── Call 2: Diagnosis based on extracted facts ──
         const diagnosisPrompt = (facts: string) => `You are a senior engineer specializing in ${this.srData.product || 'Oracle products'}.
@@ -2518,17 +2540,19 @@ Output JSON:
   "specificFix": "exact parameter names and values or steps to resolve",
   "specificSearchQuery": "5-7 word query targeting this exact hypothesis",
   "keyFacts": ["3-5 most important facts that prove this diagnosis"]
-}`;
+}`
+            + '\n\nIMPORTANT: Respond with ONLY a valid JSON object. Start with { and end with }. No markdown, no code fences, no explanation before or after the JSON.';
 
         const callLLM = async (prompt: string, maxTokens: number): Promise<string> => {
-            if (this.getEffectiveModel() === 'groq') {
+            if (this.getEffectiveModel() === 'oca') {
+                return await callWithOCA(prompt, maxTokens);
+            } else if (this.getEffectiveModel() === 'groq') {
                 try {
                     const res = await groq!.chat.completions.create({
                         model: GROQ_MODEL,
                         messages: [{ role: 'user', content: prompt }],
                         temperature: 0,
                         max_tokens: maxTokens,
-                        response_format: { type: 'json_object' }
                     });
                     return res.choices[0]?.message?.content || '{}';
                 } catch (e: any) {
@@ -2670,6 +2694,11 @@ Output JSON:
         }
 
         return content.trim();
+    }
+
+    // ✅ NEW: Synthesize with OCA
+    private async synthesizeWithOCA(prompt: string, maxTokens = 1500): Promise<string> {
+        return await callWithOCA(prompt, maxTokens);
     }
 
     // ✅ NEW: Synthesize with Ollama

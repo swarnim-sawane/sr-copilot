@@ -8,6 +8,8 @@ interface Capabilities {
     groq: boolean;
     bugdb: boolean;
     ollama: boolean;
+    oca: boolean;
+    ocaStale: boolean;
     checkedAt: Date | null;
 }
 
@@ -16,11 +18,20 @@ export const CAPS: Capabilities = {
     groq: false,
     bugdb: false,
     ollama: false,
+    oca: false,
+    ocaStale: false,
     checkedAt: null,
 };
 
 export async function detectCapabilities(): Promise<void> {
     console.log('\n[Capabilities] Detecting available services...');
+
+    const ocaTokenSetAt = parseInt(process.env.OCA_TOKEN_SET_AT ?? '0');
+    const ocaTokenAgeHours = ocaTokenSetAt > 0
+        ? (Date.now() - ocaTokenSetAt) / (1000 * 60 * 60)
+        : 0;
+    CAPS.oca = !!process.env.OCA_TOKEN;
+    CAPS.ocaStale = ocaTokenSetAt > 0 && ocaTokenAgeHours > 3;
 
     await Promise.allSettled([
         checkGroq(),
@@ -34,7 +45,18 @@ export async function detectCapabilities(): Promise<void> {
     console.log(`[Capabilities] │ Groq API   : ${CAPS.groq   ? '✅ available  ' : '❌ unavailable'} │`);
     console.log(`[Capabilities] │ BugDB      : ${CAPS.bugdb  ? '✅ available  ' : '❌ unavailable'} │`);
     console.log(`[Capabilities] │ Ollama     : ${CAPS.ollama ? '✅ available  ' : '❌ unavailable'} │`);
+    console.log(`[Capabilities] │ OCA        : ${CAPS.oca ? '✅ available  ' : '❌ unavailable'} │`);
     console.log('[Capabilities] └─────────────────────────────┘');
+
+
+    if (CAPS.oca) {
+        console.log('[Capabilities]   OCA: ✅ (token present)');
+        if (CAPS.ocaStale) {
+            console.warn(`[Capabilities]   OCA: ⚠️ token stale (${ocaTokenAgeHours.toFixed(1)}h) — refresh recommended`);
+        }
+    } else {
+        console.log('[Capabilities]   OCA: ❌ OCA_TOKEN not set');
+    }
 
     if (!CAPS.groq && !CAPS.ollama) {
         console.warn('[Capabilities] No LLM available — chat will not work');

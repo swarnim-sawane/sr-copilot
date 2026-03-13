@@ -1,10 +1,46 @@
 // LLM query generation and SR summarization with ENHANCED CONTEXT HANDLING
 import { searchSRChunks } from "./vector.js";
 import { Groq } from 'groq-sdk';
+import OpenAI from 'openai';
 
 export const GROQ_API_KEY = process.env.GROQ_API_KEY;
 export const GROQ_MODEL = process.env.GROQ_MODEL || "llama-3.3-70b-versatile";
 export const groq = GROQ_API_KEY ? new Groq({ apiKey: GROQ_API_KEY }) : null;
+
+export const OCA_BASE_URL = process.env.OCA_BASE_URL;
+export const OCA_TOKEN = process.env.OCA_TOKEN;
+export const OCA_MODEL = process.env.OCA_MODEL ?? 'oca/gpt-5.4';
+
+export const ocaClient = OCA_TOKEN && OCA_BASE_URL
+  ? new OpenAI({ apiKey: OCA_TOKEN, baseURL: OCA_BASE_URL })
+  : null;
+
+export async function callWithOCA(
+  prompt: string,
+  maxTokens = 1500,
+  onChunk?: (chunk: string) => void
+): Promise<string> {
+  if (!ocaClient) throw new Error('OCA not configured');
+  const stream = await ocaClient.chat.completions.create({
+    model: OCA_MODEL,
+    messages: [
+      { role: 'system', content: 'You are a helpful Oracle Support assistant.' },
+      { role: 'user', content: prompt }
+    ],
+    stream: true,
+    max_tokens: maxTokens,
+    temperature: 0.2,
+  });
+  let out = '';
+  for await (const chunk of stream) {
+    if (chunk.choices[0]?.finish_reason === 'stop') break;
+    const delta = chunk.choices[0]?.delta?.content ?? '';
+    if (!delta) continue;
+    out += delta;
+    if (onChunk) onChunk(delta);
+  }
+  return out.trim();
+}
 
 interface OllamaGenerateRequest {
   model: string;
@@ -996,16 +1032,15 @@ export async function generateChatResponseWithModel(
   srData: any,
   question: string,
   history: Array<{ role: string; content: string }>,
-  useGroq: boolean = false,
   onChunk?: (chunk: string) => void
 ): Promise<string> {
   try {
     // Build context (same for both models)
     let messageContext = '';
     console.log('[Chat] generateChatResponseWithModel called');
-    console.log('[Chat] useGroq parameter:', useGroq);
     console.log('[Chat] groq instance exists:', !!groq);
     console.log('[Chat] GROQ_API_KEY exists:', !!GROQ_API_KEY);
+    console.log('[Chat] ocaClient exists:', !!ocaClient);
 
     try {
       console.log(`[Chat] Using vector search for question: "${question}"`);
@@ -1088,9 +1123,31 @@ ${filesContext}
 ${toneInstructions}
 
 **Your Response:**`;
-    console.log('[Chat] Routing decision - useGroq:', useGroq, 'groq exists:', !!groq); // ADD THIS
-    // ✅ ROUTE TO GROQ OR OLLAMA
-    if (useGroq && groq) {
+    const maxTokens = isFormalRequested ? 1200 : 800;
+    // ✅ ROUTE TO OCA OR GROQ OR OLLAMA
+    if (ocaClient) {
+      console.log(`[Chat] 🚀 Using OCA (${OCA_MODEL})`);
+      const stream = await ocaClient.chat.completions.create({
+        model: OCA_MODEL,
+        messages: [
+          { role: 'system', content: 'You are a helpful Oracle Support assistant.' },
+          { role: 'user', content: prompt }
+        ],
+        stream: true,
+        max_tokens: maxTokens,
+        temperature: 0.2,
+      });
+
+      let fullResponse = '';
+      for await (const chunk of stream) {
+        if (chunk.choices[0]?.finish_reason === 'stop') break;
+        const delta = chunk.choices[0]?.delta?.content ?? '';
+        if (!delta) continue;
+        fullResponse += delta;
+        if (onChunk) onChunk(delta);
+      }
+      return fullResponse.trim();
+    } else if (groq) {
       console.log(`[Chat] 🚀 Using Groq (${GROQ_MODEL})`);
       return await generateGroqStreamingResponse(prompt, onChunk);
     } else {
