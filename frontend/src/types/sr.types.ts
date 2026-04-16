@@ -126,3 +126,33 @@ export interface SystemEventMessage {
   type: 'sr-loaded' | 'file-uploaded' | 'template-generated' | 'bug-found';
   metadata: any;
 }
+
+// ── Agentic UI Types ──────────────────────────────────────────────────────
+
+export interface AgentStepEvent {
+  type: 'step_start' | 'step_complete';
+  stepIndex: number;
+  name: string;
+  tool?: string;
+  duration?: number;
+  resultSummary?: string;
+}
+
+export interface AgentFinding {
+  fact: string;
+  confidence: number;
+  sourceIndex?: number;
+}
+
+export interface AgentPlan {
+  steps: string[];
+  totalSteps: number;
+}
+
+export interface AgentExecutionState {
+  plan: AgentPlan | null;
+  steps: AgentStepEvent[];
+  findings: AgentFinding[];
+  confidence: number;
+  isRunning: boolean;
+}

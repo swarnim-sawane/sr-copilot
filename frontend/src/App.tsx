@@ -8,7 +8,6 @@ import { KBSearch } from "@/pages/KBSearch";
 import { ChatProvider } from "@/contexts/ChatContext";
 import { ThemeProvider } from "@/components/ThemeProvider";
 import { CommandPalette } from "@/components/CommandPalette";
-import { SRDetailPage } from '@/pages/SRDetailPage';
 import { TooltipProvider } from "@/components/ui/tooltip";
 
 const queryClient = new QueryClient();
@@ -47,7 +46,6 @@ const App = () => (
               <Route path="/" element={<SidebarLayout />}>
                 <Route index element={<EmptyState />} />
                 <Route path="sr/:srNumber" element={<SRConversationPage />} />
-                <Route path="/sr/:srNumber" element={<SRDetailPage />} />
               </Route>
               <Route path="/analytics" element={<Analytics />} />
               <Route path="/kb-search" element={<KBSearch />} />

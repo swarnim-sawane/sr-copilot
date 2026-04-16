@@ -1,8 +1,12 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useState, useRef } from 'react';
 import { useParams } from 'react-router-dom';
 import type { SRData, KBLink } from '@/types/sr.types';
 import { fetchSRDetails, analyzeSR, searchKB, checkKBSearchStatus, generateKBQuery } from '@/api/api';
-import { Loader2, Sparkles, AlertCircle, Package, Clock, User, FileText, BookOpen, Copy, Search, RefreshCw } from 'lucide-react';
+import {
+  Loader2, Sparkles, AlertCircle, Package, Clock, User, FileText, BookOpen,
+  Copy, Search, RefreshCw, Zap, FlaskConical, CheckCircle2, Circle,
+  ChevronRight,
+} from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
@@ -14,6 +18,72 @@ import ReactMarkdown from 'react-markdown';
 import { Prism as SyntaxHighlighter } from 'react-syntax-highlighter';
 import { oneDark } from 'react-syntax-highlighter/dist/esm/styles/prism';
 import FileUploadPanel from '@/components/FileUploadPanel';
+import { TriageCard } from '@/components/triage/TriageCard';
+import { ActionQueue } from '@/components/triage/ActionQueue';
+import { ResearchPanel } from '@/components/triage/ResearchPanel';
+
+// ── Lifecycle pipeline stages ─────────────────────────────────────────────────
+const PIPELINE_STAGES = [
+  { key: 'INTAKE',            label: 'Intake' },
+  { key: 'TRIAGING',          label: 'Triage' },
+  { key: 'RESEARCHING',       label: 'Research' },
+  { key: 'SYNTHESIZING',      label: 'Synthesis' },
+  { key: 'AWAITING_APPROVAL', label: 'Approval' },
+  { key: 'RESPONDED',         label: 'Sent' },
+] as const;
+
+type LifecycleState = typeof PIPELINE_STAGES[number]['key'] | 'CLOSED' | 'ERROR' | 'NOT_ACTIVATED';
+
+function stageIndex(state: LifecycleState): number {
+  return PIPELINE_STAGES.findIndex(s => s.key === state);
+}
+
+function LifecyclePipeline({ state, pendingCount }: { state: LifecycleState; pendingCount: number }) {
+  const current = stageIndex(state);
+  const isError = state === 'ERROR';
+
+  return (
+    <div className="flex items-center gap-1 flex-wrap">
+      {PIPELINE_STAGES.map((stage, i) => {
+        const done    = i < current;
+        const active  = i === current;
+        const future  = i > current;
+        const isApproval = stage.key === 'AWAITING_APPROVAL';
+
+        return (
+          <div key={stage.key} className="flex items-center gap-1">
+            <div className={`
+              flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-medium transition-all
+              ${active && !isError ? 'bg-blue-100 text-blue-700 dark:bg-blue-900/40 dark:text-blue-300 ring-1 ring-blue-400' : ''}
+              ${done ? 'bg-green-50 text-green-700 dark:bg-green-900/30 dark:text-green-400' : ''}
+              ${future ? 'text-muted-foreground' : ''}
+              ${isError && active ? 'bg-red-100 text-red-700' : ''}
+            `}>
+              {done ? (
+                <CheckCircle2 className="h-3 w-3 text-green-500" />
+              ) : active && !isError ? (
+                <Loader2 className="h-3 w-3 animate-spin" />
+              ) : (
+                <Circle className="h-3 w-3 opacity-30" />
+              )}
+              {stage.label}
+              {isApproval && pendingCount > 0 && (
+                <span className="bg-amber-500 text-white rounded-full px-1 text-[10px] ml-0.5">
+                  {pendingCount}
+                </span>
+              )}
+            </div>
+            {i < PIPELINE_STAGES.length - 1 && (
+              <ChevronRight className="h-3 w-3 text-muted-foreground/40 shrink-0" />
+            )}
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+const API_BASE = import.meta.env.VITE_API_URL || 'http://localhost:3000';
 
 export function SRConversationPage() {
   const { srNumber } = useParams();
@@ -30,6 +100,11 @@ export function SRConversationPage() {
   const [activeTab, setActiveTab] = useState('summary');
   const [extensionHealthy, setExtensionHealthy] = useState<boolean | null>(null);
   const [fileUploadEvent, setFileUploadEvent] = useState<{ fileName: string; fileType: string; id: string } | null>(null);
+  // Orchestrator state
+  const [pendingActionsCount, setPendingActionsCount] = useState(0);
+  const [actionsExpanded, setActionsExpanded] = useState(false);
+  const [lifecycleState, setLifecycleState] = useState<LifecycleState>('NOT_ACTIVATED');
+  const lifecyclePollRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
   useEffect(() => {
     if (!srNumber) return;
@@ -42,6 +117,35 @@ export function SRConversationPage() {
     });
   }, []);
 
+  // ── Lifecycle state polling ────────────────────────────────────────────────
+  useEffect(() => {
+    if (!srNumber) return;
+
+    const poll = async () => {
+      try {
+        const res  = await fetch(`${API_BASE}/api/sr/${srNumber}/state`);
+        const data = await res.json();
+        const s: LifecycleState = data.state || 'NOT_ACTIVATED';
+        setLifecycleState(s);
+        setPendingActionsCount(data.pendingActionsCount || 0);
+
+        // Stop polling once we reach a terminal / stable state
+        const terminal: LifecycleState[] = ['AWAITING_APPROVAL', 'RESPONDED', 'CLOSED', 'ERROR'];
+        if (terminal.includes(s) && lifecyclePollRef.current) {
+          clearInterval(lifecyclePollRef.current);
+          lifecyclePollRef.current = null;
+        }
+      } catch {/* non-critical */}
+    };
+
+    poll();
+    lifecyclePollRef.current = setInterval(poll, 5000);
+
+    return () => {
+      if (lifecyclePollRef.current) clearInterval(lifecyclePollRef.current);
+    };
+  }, [srNumber]);
+
   async function loadSR() {
     setLoading(true);
     setError(null);
@@ -51,6 +155,10 @@ export function SRConversationPage() {
       setSr(srData as SRData);
       setAnalysis(analysisData || null);
       setKbLinks(links || []);
+
+      // ── Kick off proactive orchestrator — fire-and-forget ───────────────
+      fetch(`${API_BASE}/api/sr/${srNumber}/activate`, { method: 'POST' })
+        .catch(() => {/* non-critical */});
     } catch (e: any) {
       console.error('[SR Load] Error:', e);
       setError(e.message || 'Failed to load SR');
@@ -327,8 +435,8 @@ export function SRConversationPage() {
               <Badge
                 variant="outline"
                 className="font-medium shadow-sm"
-                style={{ 
-                  borderLeftColor: getSeverityColor(sr.severity || '4'), 
+                style={{
+                  borderLeftColor: getSeverityColor(sr.severity || '4'),
                   borderLeftWidth: '3px',
                   paddingLeft: '12px'
                 }}
@@ -346,6 +454,13 @@ export function SRConversationPage() {
                 {sr.status || 'Working'}
               </Badge>
             </div>
+
+            {/* ── Agent pipeline status ── */}
+            {lifecycleState !== 'NOT_ACTIVATED' && (
+              <div className="pt-1">
+                <LifecyclePipeline state={lifecycleState} pendingCount={pendingActionsCount} />
+              </div>
+            )}
           </div>
         </div>
 
@@ -355,6 +470,21 @@ export function SRConversationPage() {
             <TabsTrigger value="summary" className="gap-2 data-[state=active]:shadow-sm">
               <Sparkles className="h-4 w-4" />
               Summary
+            </TabsTrigger>
+            <TabsTrigger value="research" className="gap-2 data-[state=active]:shadow-sm relative">
+              <FlaskConical className="h-4 w-4" />
+              Research
+              {(lifecycleState === 'RESEARCHING' || lifecycleState === 'SYNTHESIZING') && (
+                <span className="flex h-2 w-2 ml-0.5">
+                  <span className="animate-ping absolute inline-flex h-2 w-2 rounded-full bg-blue-400 opacity-75" />
+                  <span className="relative inline-flex rounded-full h-2 w-2 bg-blue-500" />
+                </span>
+              )}
+              {lifecycleState === 'AWAITING_APPROVAL' && (
+                <Badge className="ml-1 px-1.5 py-0 h-4 text-[10px] bg-green-500 text-white">
+                  Ready
+                </Badge>
+              )}
             </TabsTrigger>
             <TabsTrigger value="kb" className="gap-2 data-[state=active]:shadow-sm">
               <BookOpen className="h-4 w-4" />
@@ -380,9 +510,46 @@ export function SRConversationPage() {
             </TabsTrigger>
           </TabsList>
 
-          {/* Summary Tab - Full width content */}
+          {/* Summary Tab */}
           <TabsContent value="summary" className="flex-1 overflow-y-auto m-0 p-0 tab-content-enter">
             <div className="max-w-5xl mx-auto p-6 space-y-6">
+              {/* ── Triage Card (always shown at top, auto-refreshes) ── */}
+              <TriageCard srNumber={srNumber!} />
+
+              {/* ── Research shortcut when research is ready ── */}
+              {(lifecycleState === 'AWAITING_APPROVAL' || lifecycleState === 'RESPONDED') && (
+                <button
+                  onClick={() => setActiveTab('research')}
+                  className="w-full flex items-center justify-between px-4 py-3 bg-green-50 dark:bg-green-950/30 border border-green-200 dark:border-green-800 rounded-lg hover:bg-green-100 dark:hover:bg-green-950/50 transition-colors"
+                >
+                  <div className="flex items-center gap-2">
+                    <CheckCircle2 className="h-4 w-4 text-green-600" />
+                    <span className="text-sm font-medium text-green-800 dark:text-green-300">
+                      Research complete — synthesis and draft response ready
+                    </span>
+                  </div>
+                  <span className="text-xs text-green-600 dark:text-green-400 font-medium">
+                    View Research →
+                  </span>
+                </button>
+              )}
+              {(lifecycleState === 'RESEARCHING' || lifecycleState === 'SYNTHESIZING') && (
+                <button
+                  onClick={() => setActiveTab('research')}
+                  className="w-full flex items-center justify-between px-4 py-3 bg-blue-50 dark:bg-blue-950/30 border border-blue-200 dark:border-blue-800 rounded-lg hover:bg-blue-100 dark:hover:bg-blue-950/50 transition-colors"
+                >
+                  <div className="flex items-center gap-2">
+                    <Loader2 className="h-4 w-4 animate-spin text-blue-500" />
+                    <span className="text-sm font-medium text-blue-800 dark:text-blue-300">
+                      Research squad working — KB, Slack, and web search in progress
+                    </span>
+                  </div>
+                  <span className="text-xs text-blue-600 dark:text-blue-400 font-medium">
+                    Watch live →
+                  </span>
+                </button>
+              )}
+
               {analysis?.summary ? (
                 <section className="space-y-4">
                   <div className="flex items-center justify-between">
@@ -532,6 +699,27 @@ export function SRConversationPage() {
             </div>
           </TabsContent>
 
+          {/* Research Tab */}
+          <TabsContent value="research" className="flex-1 overflow-y-auto m-0 p-0 tab-content-enter">
+            <div className="max-w-5xl mx-auto p-6">
+              {lifecycleState === 'NOT_ACTIVATED' ? (
+                <Card className="border-2 border-dashed">
+                  <div className="p-16 text-center">
+                    <div className="w-16 h-16 rounded-2xl bg-muted flex items-center justify-center mx-auto mb-4">
+                      <FlaskConical className="h-8 w-8 text-muted-foreground" />
+                    </div>
+                    <h3 className="text-lg font-semibold mb-2">Research Not Started</h3>
+                    <p className="text-sm text-muted-foreground mb-4">
+                      Open this SR — the agent pipeline starts automatically when you visit the page.
+                    </p>
+                  </div>
+                </Card>
+              ) : (
+                <ResearchPanel srNumber={srNumber!} />
+              )}
+            </div>
+          </TabsContent>
+
           {/* KB Articles Tab - Full height */}
           <TabsContent value="kb" className="flex-1 m-0 p-0 overflow-hidden tab-content-enter">
             <KBResultsSection
@@ -632,16 +820,60 @@ export function SRConversationPage() {
         </Tabs>
       </div>
 
-      {/* Chat Sidebar - Improved border */}
-      <aside className="w-[420px] flex-shrink-0 h-full border-l-2 border-border bg-card shadow-lg overflow-hidden">
-        <ChatInterface
-          srNumber={srNumber!}
-          srTitle={sr.title}
-          srProduct={sr.product ?? undefined}
-          srSeverity={sr.severity ?? undefined}
-          messageCount={sr.messages.length}
-          fileUploadEvent={fileUploadEvent}
-        />
+      {/* Right Sidebar — Action Queue + Chat */}
+      <aside className="w-[420px] flex-shrink-0 h-full border-l-2 border-border bg-card shadow-lg overflow-hidden flex flex-col">
+
+        {/* ── Pending Actions Banner (collapses to strip when no actions) ── */}
+        {pendingActionsCount > 0 && !actionsExpanded && (
+          <button
+            onClick={() => setActionsExpanded(true)}
+            className="flex items-center justify-between w-full px-4 py-2.5 bg-amber-500/10 border-b border-amber-400/30 hover:bg-amber-500/20 transition-colors shrink-0"
+          >
+            <div className="flex items-center gap-2">
+              <Zap className="h-3.5 w-3.5 text-amber-500 shrink-0" />
+              <span className="text-xs font-semibold text-amber-700 dark:text-amber-400">
+                {pendingActionsCount} action{pendingActionsCount !== 1 ? 's' : ''} awaiting approval
+              </span>
+            </div>
+            <span className="text-xs text-amber-600 dark:text-amber-500">Review →</span>
+          </button>
+        )}
+
+        {/* ── Expanded Action Queue Panel ── */}
+        {actionsExpanded && (
+          <div className="flex flex-col shrink-0 max-h-[55%] border-b border-border">
+            <div className="flex items-center justify-between px-4 py-2.5 border-b bg-muted/30 shrink-0">
+              <div className="flex items-center gap-2">
+                <Zap className="h-4 w-4 text-amber-500" />
+                <span className="text-sm font-semibold">Action Queue</span>
+                {pendingActionsCount > 0 && (
+                  <Badge className="bg-amber-500 text-white text-xs px-1.5 py-0">{pendingActionsCount}</Badge>
+                )}
+              </div>
+              <button
+                onClick={() => setActionsExpanded(false)}
+                className="text-xs text-muted-foreground hover:text-foreground"
+              >
+                ✕ close
+              </button>
+            </div>
+            <div className="overflow-y-auto p-3">
+              <ActionQueue srNumber={srNumber!} onQueueChange={setPendingActionsCount} />
+            </div>
+          </div>
+        )}
+
+        {/* ── Chat Interface (fills remaining height) ── */}
+        <div className="flex-1 overflow-hidden">
+          <ChatInterface
+            srNumber={srNumber!}
+            srTitle={sr.title}
+            srProduct={sr.product ?? undefined}
+            srSeverity={sr.severity ?? undefined}
+            messageCount={sr.messages.length}
+            fileUploadEvent={fileUploadEvent}
+          />
+        </div>
       </aside>
     </div>
   );

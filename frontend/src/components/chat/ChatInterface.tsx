@@ -5,7 +5,8 @@ import { Textarea } from '@/components/ui/textarea';
 import { Card } from '@/components/ui/card';
 import { useChat } from '@/contexts/ChatContext';
 import { sendSRChatStreaming, getSRBugs, loadChatHistory, clearChatHistory } from '@/api/api';
-import type { ChatMessage, SystemEventMessage, GeneratedTemplate } from '@/types/sr.types';
+import type { ChatMessage, SystemEventMessage, GeneratedTemplate, AgentExecutionState } from '@/types/sr.types';
+import AgentTimeline from '@/components/chat/AgentTimeline';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { Prism as SyntaxHighlighter } from 'react-syntax-highlighter';
@@ -83,6 +84,15 @@ export function ChatInterface({ srNumber, srTitle, srProduct, srSeverity, messag
   const [bugCards, setBugCards] = useState<any[]>([]);
   const [proactiveSignals, setProactiveSignals] = useState<{ icon: string; text: string }[]>([]);
   const [clearDialogOpen, setClearDialogOpen] = useState(false);
+
+  // Agent execution state for timeline visualization
+  const [agentState, setAgentState] = useState<AgentExecutionState>({
+    plan: null,
+    steps: [],
+    findings: [],
+    confidence: 0,
+    isRunning: false,
+  });
 
   // Perplexity-style metadata per message
   interface MsgSource { n: number; url: string; title: string; domain: string; type: string; }
@@ -246,6 +256,11 @@ export function ChatInterface({ srNumber, srTitle, srProduct, srSeverity, messag
     setCurrentThought('');
     setIsThinking(false);
 
+    // Reset agent state for new query
+    if (effectiveMode === 'deep') {
+      setAgentState({ plan: null, steps: [], findings: [], confidence: 0, isRunning: true });
+    }
+
     const userMsg: ChatMessage = {
       id: Date.now().toString(),
       role: 'user',
@@ -323,6 +338,7 @@ export function ChatInterface({ srNumber, srTitle, srProduct, srSeverity, messag
           setIsThinking(false);
           setStreamingMessageId(null);
           setLoading(srNumber, false);
+          setAgentState(prev => ({ ...prev, isRunning: false }));
         },
         (error: string) => {
           abortControllerRef.current = null;
@@ -356,7 +372,7 @@ export function ChatInterface({ srNumber, srTitle, srProduct, srSeverity, messag
             [aiMsgId]: { ...prev[aiMsgId], followUps: followUps ?? [] },
           }));
         },
-        (count: number, sourceCount: number) => {
+        (count: number, sourceCount: number, confidence?: number) => {
           setMsgMeta(prev => ({
             ...prev,
             [aiMsgId]: {
@@ -365,8 +381,30 @@ export function ChatInterface({ srNumber, srTitle, srProduct, srSeverity, messag
               sourceCount: sourceCount,
             },
           }));
+          if (confidence !== undefined) {
+            setAgentState(prev => ({ ...prev, confidence }));
+          }
         },
-        controller.signal
+        controller.signal,
+        // ── Agentic SSE callbacks ──
+        (plan) => {
+          setAgentState(prev => ({ ...prev, plan }));
+        },
+        (step) => {
+          setAgentState(prev => ({
+            ...prev,
+            steps: [...prev.steps.filter(s => !(s.type === 'step_start' && s.stepIndex === step.stepIndex && step.type === 'step_complete')), step],
+          }));
+        },
+        (finding) => {
+          setAgentState(prev => ({
+            ...prev,
+            findings: [...prev.findings, finding],
+          }));
+        },
+        (score) => {
+          setAgentState(prev => ({ ...prev, confidence: score }));
+        }
       );
 
     } catch (e: any) {
@@ -603,6 +641,11 @@ export function ChatInterface({ srNumber, srTitle, srProduct, srSeverity, messag
             return <TemplateGeneratedCard key={item.key} template={item.data} />;
           })
         }
+
+        {/* Agent Execution Timeline (deep mode) */}
+        {(agentState.isRunning || agentState.plan) && searchMode === 'deep' && (
+          <AgentTimeline state={agentState} />
+        )}
 
         {isThinking && thoughts.length > 0 && (
           <div className="flex justify-start w-full px-2 mb-4">

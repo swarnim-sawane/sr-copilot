@@ -1,6 +1,6 @@
 // src/api/api.ts
 
-import type { SRData, ChatMessage } from '@/types/sr.types';
+import type { SRData, ChatMessage, AgentPlan, AgentStepEvent, AgentFinding } from '@/types/sr.types';
 
 const API_BASE = import.meta.env.VITE_API_URL || 'http://localhost:3000';
 console.log('[API] API_BASE:', API_BASE);
@@ -93,8 +93,13 @@ export async function sendSRChatStreaming(
   onError: (error: string) => void,
   onSources?: (sources: any[]) => void,
   onFollowUps?: (followUps: string[]) => void,
-  onToolCount?: (count: number, sourceCount: number) => void,
-  signal?: AbortSignal
+  onToolCount?: (count: number, sourceCount: number, confidence?: number) => void,
+  signal?: AbortSignal,
+  // New agentic SSE callbacks
+  onAgentPlan?: (plan: AgentPlan) => void,
+  onStepUpdate?: (step: AgentStepEvent) => void,
+  onFinding?: (finding: AgentFinding) => void,
+  onConfidence?: (score: number) => void,
 ): Promise<void> {
   console.log('[API] Sending chat with mode:', mode, 'product:', selectedProduct, 'useGroq:', useGroq);
 
@@ -161,8 +166,20 @@ export async function sendSRChatStreaming(
             console.log('[API] Follow-ups received:', data.followUps?.length);
             onFollowUps?.(data.followUps ?? []);
           } else if (data.type === 'toolcount') {
-            console.log('[API] Tool count:', data.count, 'sources:', data.sourceCount);
-            onToolCount?.(data.count, data.sourceCount);
+            console.log('[API] Tool count:', data.count, 'sources:', data.sourceCount, 'confidence:', data.confidence);
+            onToolCount?.(data.count, data.sourceCount, data.confidence);
+          } else if (data.type === 'agent_plan') {
+            console.log('[API] Agent plan:', data.steps?.length, 'steps');
+            onAgentPlan?.({ steps: data.steps, totalSteps: data.totalSteps });
+          } else if (data.type === 'step_start' || data.type === 'step_complete') {
+            console.log(`[API] Step ${data.type}:`, data.name);
+            onStepUpdate?.(data as AgentStepEvent);
+          } else if (data.type === 'finding') {
+            console.log('[API] Finding:', data.fact);
+            onFinding?.({ fact: data.fact, confidence: data.confidence, sourceIndex: data.sourceIndex });
+          } else if (data.type === 'confidence_update') {
+            console.log('[API] Confidence:', data.score);
+            onConfidence?.(data.score);
           } else if (data.type === 'done') {
             console.log('[API] Stream completed');
             onComplete();
